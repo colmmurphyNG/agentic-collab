@@ -58,6 +58,27 @@ describe('parseClaudeUsage', () => {
     assert.ok(!buckets.some(b => b.pctUsed === 95 || b.pctUsed === 56), JSON.stringify(buckets));
   });
 
+  it('parses a 0% bucket that has no progress bar, as after a monthly reset', () => {
+    const output = [
+      '  Usage credits',
+      '                                                     0% used',
+      '  $3.94 / $5,000.00 spent · Resets Jan 1, 2027 (Europe/Dublin)',
+      '  Session',
+      '  Estimated cost:         $0.0000',
+    ].join('\n');
+
+    const buckets = parseClaudeUsage(output);
+    const credits = buckets.find(b => b.label === 'Usage credits');
+    assert.ok(credits, JSON.stringify(buckets));
+    assert.equal(credits.pctUsed, 0);
+    assert.equal(credits.resetsAt, 'Jan 1, 2027 (Europe/Dublin)');
+  });
+
+  it('ignores a bare "N% used" line with no bar and no reset line after it', () => {
+    const buckets = parseClaudeUsage('  Some heading\n  40% used\n  unrelated text');
+    assert.equal(buckets.length, 0, JSON.stringify(buckets));
+  });
+
   it('parses three buckets including Sonnet-only', () => {
     const output = [
       '  Current session',
