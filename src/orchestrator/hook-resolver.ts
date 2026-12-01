@@ -111,6 +111,21 @@ function isKeystrokesHook(v: StructuredHook): v is KeystrokesHook {
   return 'keystrokes' in v;
 }
 
+/**
+ * Whether a start hook puts the spawn task on the launch line. Only the adapter preset does;
+ * a shell, send, keystrokes or pipeline hook launches without it, so the caller must type it in.
+ */
+export function startHookCarriesTask(value: string | StructuredHook | PipelineStep[] | null | undefined): boolean {
+  if (value == null) return true;
+  if (Array.isArray(value)) return false;
+  if (typeof value === 'string') {
+    const deserialized = deserializeHookValue(value);
+    if (deserialized != null && typeof deserialized !== 'string') return startHookCarriesTask(deserialized);
+    return value.trim().startsWith('preset:');
+  }
+  return 'preset' in value;
+}
+
 // ── Resolver ──
 
 /**
