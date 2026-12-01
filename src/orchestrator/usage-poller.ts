@@ -547,7 +547,9 @@ export function parseClaudeUsage(output: string): UsageBucket[] {
       // Old format: progress bar on same line or line above, reset info below
       const hasBarOnLine = PROGRESS_BAR_RE.test(line);
       const hasBarAbove = i > 0 && PROGRESS_BAR_RE.test(lines[i - 1]!);
-      if (hasBarOnLine || hasBarAbove) {
+      // Near 0% the screen draws no bar at all, so a reset line just below also identifies a bucket.
+      const hasResetBelow = lines.slice(i + 1, i + 3).some(l => /Resets\s/.test(l));
+      if (hasBarOnLine || hasBarAbove || hasResetBelow) {
         let label = '';
         for (let j = i - 1; j >= 0; j--) {
           const l = lines[j]!.trim();
