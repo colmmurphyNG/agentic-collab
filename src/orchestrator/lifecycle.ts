@@ -28,7 +28,7 @@ import { shellQuote, sleep } from '../shared/utils.ts';
 import { applyRoute } from './gateway-route.ts';
 import { getAdapter } from './adapters/index.ts';
 import { resolvePersonaPath, loadPersona, composeSystemPrompt, getPersonasDir, toHostPath, parseFrontmatter } from './persona.ts';
-import { resolveHook } from './hook-resolver.ts';
+import { resolveHook, startHookCarriesTask } from './hook-resolver.ts';
 import type { HookResult, TemplateVars } from './hook-resolver.ts';
 import type { AccountStore } from './accounts.ts';
 import { resolveEffectiveConfig } from './engine-config-resolver.ts';
@@ -529,6 +529,22 @@ async function injectRename(
       pressEnter: true,
     });
   }
+}
+
+/**
+ * Type the task into the new session when the start hook launched without it.
+ * Only the adapter preset puts the task on the launch line; every custom hook drops it.
+ */
+export async function pasteTaskIfHookDroppedIt(
+  ctx: LifecycleContext,
+  proxyId: string,
+  tmuxSession: string,
+  hookStart: AgentRecord['hookStart'],
+  task: string | undefined,
+): Promise<void> {
+  if (!task || startHookCarriesTask(hookStart)) return;
+  await sleep(POST_RENAME_TASK_DELAY_MS);
+  await ctx.proxyDispatch(proxyId, { action: 'paste', sessionName: tmuxSession, text: task, pressEnter: true });
 }
 
 /**
@@ -1061,8 +1077,9 @@ export async function spawnAgent(
     const capturedNow = await dispatchHookResult(ctx, opts.proxyId, tmuxSession, wrappedStart, { agentName: opts.name });
     const sessionId = reconcileSessionId(opts.name, generatedSessionId, capturedNow);
 
-    // 5. Wait for CLI init, then inject /rename
+    // 5. Wait for CLI init, then inject /rename, then the task if the start hook left it off the launch line
     await injectRename(ctx, opts.proxyId, tmuxSession, adapter, opts.name);
+    await pasteTaskIfHookDroppedIt(ctx, opts.proxyId, tmuxSession, hookStart, opts.task);
 
     // Let the CLI fully initialize before finalizing state
     await sleep(POST_SPAWN_ACTIVE_DELAY_MS);
@@ -2282,8 +2299,9 @@ export async function recycleAgent(
     const capturedNow = await dispatchHookResult(ctx, proxyId, tmuxSession, wrappedStart, { agentName: name });
     const sessionId = reconcileSessionId(name, generatedSessionId, capturedNow);
 
-    // 6. Inject /rename + brief settle
+    // 6. Inject /rename, then the pick-up task if the start hook left it off the launch line
     await injectRename(ctx, proxyId, tmuxSession, adapter, name);
+    await pasteTaskIfHookDroppedIt(ctx, proxyId, tmuxSession, hookStart, recycleTask);
     await sleep(POST_SPAWN_ACTIVE_DELAY_MS);
 
     // ── Phase 3: finalize ──
