@@ -513,15 +513,21 @@ function preferOnDiskSessionId(
 // ── Shared launch-sequence helpers ──
 // Extracted from spawn/resume/reload to reduce duplication.
 
-/** Sleep, then inject the engine's /rename command (if any) into the tmux session. */
-async function injectRename(
+/**
+ * Sleep, then inject the engine's /rename command (if any) into the tmux session.
+ * An unsent rename must not stay in the box: the next paste (task or queued message)
+ * would be appended to it and swallowed as the session name.
+ */
+export async function injectRename(
   ctx: LifecycleContext,
   proxyId: string,
   tmuxSession: string,
-  adapter: ReturnType<typeof getAdapter>,
+  adapter: Pick<ReturnType<typeof getAdapter>, 'buildRenameCommand'>,
   name: string,
+  delayMs: number = RENAME_DELAY_MS,
+  submitCheckMs: number = TASK_SUBMIT_CHECK_DELAY_MS,
 ): Promise<void> {
-  await sleep(RENAME_DELAY_MS);
+  await sleep(delayMs);
   const renameCmd = adapter.buildRenameCommand(name);
   if (renameCmd) {
     await ctx.proxyDispatch(proxyId, {
@@ -530,6 +536,7 @@ async function injectRename(
       text: renameCmd,
       pressEnter: true,
     });
+    await submitTaskIfStillTyped(ctx, proxyId, tmuxSession, renameCmd, TASK_SUBMIT_RETRIES, submitCheckMs);
   }
 }
 
@@ -591,10 +598,10 @@ export async function submitTaskIfStillTyped(
     if (!cap.ok || typeof cap.data !== 'string') return;
     if (!taskStillTyped(cap.data, task)) {
       const box = inputBoxText(cap.data);
-      if (box) console.warn(`[lifecycle] ${tmuxSession}: input box not empty after task paste: ${box.slice(0, 120)}`);
+      if (box) console.warn(`[lifecycle] ${tmuxSession}: input box not empty after paste of "${task.slice(0, 20)}": ${box.slice(0, 120)}`);
       return;
     }
-    console.warn(`[lifecycle] ${tmuxSession}: task still unsent after paste, pressing Enter (attempt ${i + 1})`);
+    console.warn(`[lifecycle] ${tmuxSession}: "${task.slice(0, 20)}" still unsent after paste, pressing Enter (attempt ${i + 1})`);
     await ctx.proxyDispatch(proxyId, { action: 'send_keys', sessionName: tmuxSession, keys: 'Enter' });
   }
 }

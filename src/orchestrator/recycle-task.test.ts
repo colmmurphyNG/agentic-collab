@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRecycleTask, pasteTaskIfHookDroppedIt, inputBoxText, taskStillTyped, submitTaskIfStillTyped } from './lifecycle.ts';
+import { buildRecycleTask, pasteTaskIfHookDroppedIt, inputBoxText, taskStillTyped, submitTaskIfStillTyped, injectRename } from './lifecycle.ts';
 import type { LifecycleContext } from './lifecycle.ts';
 import { startHookCarriesTask } from './hook-resolver.ts';
 import type { ProxyCommand, ProxyResponse } from '../shared/types.ts';
@@ -161,5 +161,40 @@ describe('submitTaskIfStillTyped', () => {
     const ctx = { proxyDispatch: async (_id: string, cmd: ProxyCommand) => { calls.push(cmd); return { ok: false } as ProxyResponse; } };
     await submitTaskIfStillTyped(ctx as unknown as LifecycleContext, 'p1', 'agent-qa', TASK, 2, 0);
     assert.equal(enters(calls), 0);
+  });
+});
+
+describe('injectRename', () => {
+  const adapter = { buildRenameCommand: (n: string) => `/rename ${n}` };
+  function captureCtx(panes: string[]) {
+    const calls: ProxyCommand[] = [];
+    const ctx = {
+      proxyDispatch: async (_id: string, cmd: ProxyCommand) => {
+        calls.push(cmd);
+        if (cmd.action === 'capture') return { ok: true, data: panes.shift() ?? paneWithBox('') } as ProxyResponse;
+        return { ok: true } as ProxyResponse;
+      },
+    };
+    return { ctx: ctx as unknown as LifecycleContext, calls };
+  }
+  const enters = (calls: ProxyCommand[]) => calls.filter(c => c.action === 'send_keys' && c.keys === 'Enter').length;
+
+  it('presses Enter again when the rename is left unsent, so the next paste is not appended to it', async () => {
+    const { ctx, calls } = captureCtx([paneWithBox('/rename pwa'), paneWithBox('')]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0);
+    assert.deepEqual(calls[0], { action: 'paste', sessionName: 'agent-pwa', text: '/rename pwa', pressEnter: true });
+    assert.equal(enters(calls), 1);
+  });
+
+  it('presses nothing when the rename went through', async () => {
+    const { ctx, calls } = captureCtx([paneWithBox('')]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0);
+    assert.equal(enters(calls), 0);
+  });
+
+  it('does nothing for an engine without a rename command', async () => {
+    const { ctx, calls } = captureCtx([]);
+    await injectRename(ctx, 'p1', 'agent-x', { buildRenameCommand: () => null }, 'x', 0, 0);
+    assert.equal(calls.length, 0);
   });
 });

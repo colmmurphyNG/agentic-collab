@@ -359,8 +359,10 @@ describe('Lifecycle', () => {
     const NEW_ID = 'acbc5499-5a68-41d9-8970-424fe3804d90';
 
     // The pane shows the id only from the Nth read on, as when /status renders late.
+    // Counts only the start hook's reads; the post-rename submit check also captures.
     function ctxWithLatePane(showFrom: number): { ctx: LifecycleContext; reads: () => number } {
       let reads = 0;
+      let renamed = false;
       return {
         reads: () => reads,
         ctx: {
@@ -368,8 +370,9 @@ describe('Lifecycle', () => {
           proxyDispatch: async (_proxyId: string, command: ProxyCommand): Promise<ProxyResponse> => {
             proxyCommands.push(command);
             if (command.action === 'has_session') return { ok: true, data: false };
+            if (command.action === 'paste' && command.text?.startsWith('/rename')) renamed = true;
             if (command.action === 'capture') {
-              reads++;
+              if (!renamed) reads++;
               return { ok: true, data: reads >= showFrom ? `Session ID: ${NEW_ID}\n` : '> \n' };
             }
             return { ok: true };
