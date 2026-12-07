@@ -25,7 +25,7 @@ import type { LockManager } from '../shared/lock.ts';
 import type { ProxyCommand, ProxyResponse, AgentRecord, PipelineStep } from '../shared/types.ts';
 import { sessionName, requireProxy, canSuspend, canResume } from '../shared/agent-entity.ts';
 import { shellQuote, sleep } from '../shared/utils.ts';
-import { applyRoute } from './gateway-route.ts';
+import { applyRoute, isOverlayRoute, routeLaunchEnv } from './gateway-route.ts';
 import { getAdapter } from './adapters/index.ts';
 import { resolvePersonaPath, loadPersona, composeSystemPrompt, getPersonasDir, toHostPath, parseFrontmatter } from './persona.ts';
 import { resolveHook, startHookCarriesTask } from './hook-resolver.ts';
@@ -125,7 +125,10 @@ export function withLaunchEnv(agent: AgentRecord, cmd: string, personaFile: stri
   const reservedKeys = new Set(baseEntries.map(([key]) => key));
   const launchEntries = Object.entries(agent.launchEnv ?? {})
     .filter(([key]) => !reservedKeys.has(key));
-  return prependExports(applyRoute(agent, cmd), [...baseEntries, ...launchEntries]);
+  // Persona env wins over the route's defaults.
+  const routeEntries = routeLaunchEnv(agent)
+    .filter(([key]) => !reservedKeys.has(key) && !(key in (agent.launchEnv ?? {})));
+  return prependExports(applyRoute(agent, cmd), [...baseEntries, ...routeEntries, ...launchEntries]);
 }
 
 /**
@@ -2481,6 +2484,29 @@ export async function killAgent(
   });
 }
 
+const LAUNCHES_CLAUDE = /(^|[\s;&|])claude(\s|$)/;
+
+/**
+ * A custom button that relaunches Claude (e.g. a persona's own "reload") must keep the agent's
+ * route. The pane's shell still holds the exports from the first launch, so only the route
+ * and its env are re-applied, on each shell step that launches claude.
+ * Exported for test access.
+ */
+export function routeCustomButtonSteps(result: HookResult, agent: AgentRecord): HookResult {
+  if (!isOverlayRoute(agent.route) || agent.engine !== 'claude') return result;
+  const route = (cmd: string): string => {
+    if (!LAUNCHES_CLAUDE.test(cmd)) return cmd;
+    const routed = applyRoute(agent, cmd);
+    const env = routeLaunchEnv(agent).filter(([key]) => !(key in (agent.launchEnv ?? {})));
+    return env.length ? prependExports(routed, env) : routed;
+  };
+  if (result.mode === 'paste') return { ...result, text: route(result.text) };
+  if (result.mode === 'pipeline') {
+    return { ...result, steps: result.steps.map(s => s.type === 'shell' ? { ...s, command: route(s.command) } : s) };
+  }
+  return result;
+}
+
 /**
  * Execute a custom button pipeline for an agent.
  * Looks up the named button in the agent's custom_buttons JSON,
@@ -2518,7 +2544,7 @@ export async function executeCustomButton(
       SESSION_ID: agent.currentSessionId ?? undefined,
       capturedVars: agent.capturedVars ?? undefined,
     };
-    const result = resolveHook('exit', steps as PipelineStep[], agent, { templateVars });
+    const result = routeCustomButtonSteps(resolveHook('exit', steps as PipelineStep[], agent, { templateVars }), agent);
     await dispatchHookResult(ctx, proxyId, sessionName(agent), result, { agentName: name });
 
     ctx.db.logEvent(name, 'custom_button', undefined, { button: buttonName });

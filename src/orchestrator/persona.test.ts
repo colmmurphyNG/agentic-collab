@@ -826,6 +826,25 @@ Body.`;
       assert.equal(solo.cwd, '/solo-v2');
       assert.equal(solo.launchEnv, null);
     });
+
+    it('unquotes quoted launch env values', () => {
+      writeFileSync(join(personasDir, 'quoted.md'), [
+        '---',
+        'engine: claude',
+        'cwd: /quoted',
+        'env:',
+        '  FOO: "123"',
+        "  BAR: 'x y'",
+        '  BAZ: plain',
+        '---',
+        '# Quoted',
+      ].join('\n'));
+
+      assert.equal(syncSinglePersona(db, 'quoted', personasDir), true);
+      const quoted = db.getAgent('quoted');
+      assert.ok(quoted);
+      assert.deepEqual(quoted.launchEnv, { FOO: '123', BAR: 'x y', BAZ: 'plain' });
+    });
   });
 
   describe('syncPersonasWithDiff', () => {
