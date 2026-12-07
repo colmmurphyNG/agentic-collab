@@ -57,6 +57,8 @@ const RENAME_DELAY_MS = parseInt(process.env['RENAME_DELAY_MS'] ?? '3000', 10);
 const EXIT_WAIT_MS = parseInt(process.env['EXIT_WAIT_MS'] ?? '10000', 10);
 const POST_SPAWN_ACTIVE_DELAY_MS = parseInt(process.env['POST_SPAWN_ACTIVE_DELAY_MS'] ?? '2000', 10);
 const POST_RENAME_TASK_DELAY_MS = parseInt(process.env['POST_RENAME_TASK_DELAY_MS'] ?? '1000', 10);
+const TASK_SUBMIT_CHECK_DELAY_MS = parseInt(process.env['TASK_SUBMIT_CHECK_DELAY_MS'] ?? '2000', 10);
+const TASK_SUBMIT_RETRIES = 2;
 const INTERRUPT_KEY_DELAY_MS = parseInt(process.env['INTERRUPT_KEY_DELAY_MS'] ?? '300', 10);
 
 function prependExports(cmd: string, entries: Array<[string, string]>): string {
@@ -545,6 +547,56 @@ export async function pasteTaskIfHookDroppedIt(
   if (!task || startHookCarriesTask(hookStart)) return;
   await sleep(POST_RENAME_TASK_DELAY_MS);
   await ctx.proxyDispatch(proxyId, { action: 'paste', sessionName: tmuxSession, text: task, pressEnter: true });
+  await submitTaskIfStillTyped(ctx, proxyId, tmuxSession, task, TASK_SUBMIT_RETRIES, TASK_SUBMIT_CHECK_DELAY_MS);
+}
+
+/** The text in Claude Code's input box: the last pane line that starts with the ❯ prompt. */
+export function inputBoxText(pane: string): string | null {
+  const lines = pane.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trimStart();
+    if (line.startsWith('❯')) return line.slice(1).trim();
+  }
+  return null;
+}
+
+/**
+ * True when the task is still sitting in the input box unsent. Claude Code shows a long
+ * multi-line paste as a "[Pasted text #N ...]" placeholder rather than the text itself.
+ */
+export function taskStillTyped(pane: string, task: string): boolean {
+  const box = inputBoxText(pane);
+  if (!box) return false;
+  if (/^\[Pasted text #\d+/.test(box)) return true;
+  const head = task.trimStart().slice(0, 20);
+  return head.length > 0 && box.startsWith(head);
+}
+
+/**
+ * The paste's Enter is sometimes lost while a fresh session is still settling, leaving the
+ * task typed but unsent. Press Enter again only when a capture shows the task itself in the
+ * input box; anything else there is logged, not submitted, since it may be a half-typed command.
+ */
+export async function submitTaskIfStillTyped(
+  ctx: LifecycleContext,
+  proxyId: string,
+  tmuxSession: string,
+  task: string,
+  retries: number,
+  settleMs: number,
+): Promise<void> {
+  for (let i = 0; i < retries; i++) {
+    await sleep(settleMs);
+    const cap = await ctx.proxyDispatch(proxyId, { action: 'capture', sessionName: tmuxSession, lines: 30 });
+    if (!cap.ok || typeof cap.data !== 'string') return;
+    if (!taskStillTyped(cap.data, task)) {
+      const box = inputBoxText(cap.data);
+      if (box) console.warn(`[lifecycle] ${tmuxSession}: input box not empty after task paste: ${box.slice(0, 120)}`);
+      return;
+    }
+    console.warn(`[lifecycle] ${tmuxSession}: task still unsent after paste, pressing Enter (attempt ${i + 1})`);
+    await ctx.proxyDispatch(proxyId, { action: 'send_keys', sessionName: tmuxSession, keys: 'Enter' });
+  }
 }
 
 /**
