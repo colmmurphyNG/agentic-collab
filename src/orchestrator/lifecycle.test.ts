@@ -2346,6 +2346,39 @@ describe('Lifecycle', () => {
       );
     });
 
+    it('fills in launch variables for a button that relaunches the engine', async () => {
+      const buttons = {
+        reload: [
+          { type: 'shell', command: 'claude --resume $SESSION_ID $ADD_DIR_FLAGS --append-system-prompt-file $PERSONA_PROMPT_FILEPATH' },
+        ],
+      };
+      db.createAgent({
+        name: 'custom-btn-reload',
+        engine: 'claude',
+        cwd: '/tmp',
+        proxyId: 'p1',
+        customButtons: JSON.stringify(buttons),
+      });
+      const a = db.getAgent('custom-btn-reload')!;
+      db.updateAgentState('custom-btn-reload', 'active', a.version, {
+        tmuxSession: 'agent-custom-btn-reload',
+        proxyId: 'p1',
+        currentSessionId: 'sess-123',
+      });
+
+      proxyCommands = [];
+      await executeCustomButton(ctx, 'custom-btn-reload', 'reload');
+
+      const text = proxyCommands
+        .filter(c => c.action === 'paste')
+        .map(c => (c as { text: string }).text)
+        .find(t => t.startsWith('claude --resume'));
+      assert.ok(text, 'should paste the relaunch command');
+      assert.ok(!text.includes('$'), `no variable left unfilled: ${text}`);
+      assert.match(text, /--append-system-prompt-file \S+/);
+      assert.match(text, /--resume sess-123/);
+    });
+
     it('throws for agent with no custom buttons', async () => {
       db.createAgent({
         name: 'custom-btn-none',
