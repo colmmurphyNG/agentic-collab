@@ -199,8 +199,8 @@ describe('API Routes', () => {
       else delete process.env['AGENTIC_COLLAB_CONFIG_DIR'];
     });
 
-    it('rejects a target other than seat or gateway', async () => {
-      const { status } = await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+    it('rejects a target that is not a known route', async () => {
+      const { status } = await api('POST', '/api/agents/api-agent-grouped/route/bedrock');
       assert.equal(status, 400);
     });
 
@@ -226,6 +226,22 @@ describe('API Routes', () => {
 
       const off = await api('POST', '/api/agents/api-agent-grouped/route/seat');
       assert.equal(off.status, 200);
+      ({ data: agent } = await api('GET', '/api/agents/api-agent-grouped'));
+      assert.equal((agent as Record<string, unknown>).route, null);
+    });
+
+    it('refuses openrouter until openrouter-settings.json exists, then switches to it', async () => {
+      const refused = await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+      assert.equal(refused.status, 409);
+      assert.match(String((refused.data as Record<string, unknown>).error), /openrouter-settings\.json/);
+
+      writeFileSync(join(gwDir, 'openrouter-settings.json'), '{}');
+      const on = await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+      assert.equal(on.status, 200);
+      let { data: agent } = await api('GET', '/api/agents/api-agent-grouped');
+      assert.equal((agent as Record<string, unknown>).route, 'openrouter');
+
+      await api('POST', '/api/agents/api-agent-grouped/route/seat');
       ({ data: agent } = await api('GET', '/api/agents/api-agent-grouped'));
       assert.equal((agent as Record<string, unknown>).route, null);
     });

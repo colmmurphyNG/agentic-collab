@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import {
   applyRoute, gatewayConfigured, hostConfigDir, isAgentRoute, materialiseGatewaySettings, modelFamily,
@@ -25,10 +26,11 @@ describe('modelFamily', () => {
 });
 
 describe('isAgentRoute', () => {
-  it('accepts only seat and gateway', () => {
+  it('accepts only seat, gateway and openrouter', () => {
     assert.equal(isAgentRoute('seat'), true);
     assert.equal(isAgentRoute('gateway'), true);
-    assert.equal(isAgentRoute('openrouter'), false);
+    assert.equal(isAgentRoute('openrouter'), true);
+    assert.equal(isAgentRoute('bedrock'), false);
     assert.equal(isAgentRoute(undefined), false);
   });
 });
@@ -163,5 +165,51 @@ describe('gateway settings on disk', () => {
       writeFileSync(join(dir, 'gateway-settings.json'), JSON.stringify(overlay));
       assert.equal(applyRoute(agent('gateway', 'codex'), SEAT_CMD), SEAT_CMD);
     });
+
+    it('rewrites an openrouter agent from its own overlay, apart from the gateway', () => {
+      writeFileSync(join(dir, 'gateway-settings.json'), JSON.stringify(overlay));
+      const orOverlay = { env: { ANTHROPIC_BASE_URL: 'https://openrouter.ai/api', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'anthropic/claude-haiku-4.5' } };
+      writeFileSync(join(dir, 'openrouter-settings.json'), JSON.stringify(orOverlay));
+      const out = applyRoute(agent('openrouter'), SEAT_CMD);
+      const path = join(dir, 'openrouter-settings', 'drone.json');
+      assert.match(out, new RegExp(`--settings '${path}'`));
+      assert.match(out, /--model haiku /);
+      assert.deepEqual(JSON.parse(readFileSync(path, 'utf-8')), orOverlay);
+      assert.equal(existsSync(join(dir, 'gateway-settings', 'drone.json')), false);
+    });
+
+    it('launches an openrouter agent on the seat when only the gateway is set up', () => {
+      writeFileSync(join(dir, 'gateway-settings.json'), JSON.stringify(overlay));
+      assert.equal(applyRoute(agent('openrouter'), SEAT_CMD), SEAT_CMD);
+    });
+  });
+});
+
+describe('scripts/openrouter-key.sh (apiKeyHelper for the openrouter route)', () => {
+  const script = join(import.meta.dirname, '..', '..', 'scripts', 'openrouter-key.sh');
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'or-key-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const run = (envBody: string | null) => {
+    const file = join(dir, '.env');
+    if (envBody !== null) writeFileSync(file, envBody);
+    return spawnSync('bash', [script], { env: { PATH: process.env['PATH'], OPENROUTER_ENV_FILE: file }, encoding: 'utf-8' });
+  };
+
+  it('prints only the key, from plain, export and quoted forms', () => {
+    for (const body of ['A=1\nOPENROUTER_API_KEY=sk-or-test\nB=2\n', 'export OPENROUTER_API_KEY="sk-or-test"\n', "OPENROUTER_API_KEY='sk-or-test'\r\n"]) {
+      const r = run(body);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, 'sk-or-test\n');
+    }
+  });
+
+  it('fails, without printing anything, when the key or the file is missing', () => {
+    for (const body of ['OTHER=1\n', null]) {
+      const r = run(body);
+      assert.notEqual(r.status, 0);
+      assert.equal(r.stdout, '');
+    }
   });
 });
