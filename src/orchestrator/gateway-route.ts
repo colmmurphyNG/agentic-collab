@@ -71,9 +71,35 @@ export function routeConfigured(route: OverlayRoute): boolean {
  * Models an operator may pick per agent on a route: the overlay's `models` list.
  * Conductor reads it; it is stripped before the overlay reaches Claude Code.
  */
-export function routeModels(route: OverlayRoute): string[] {
+type RouteModelEntry = { id: string; window?: number };
+
+/** A `models` entry is a model id, or { id, window } where window is its context size in tokens. */
+function routeModelEntries(route: OverlayRoute): RouteModelEntry[] {
   const models = readJsonObject(routeOverlayPath(route))?.['models'];
-  return Array.isArray(models) ? models.filter((m): m is string => typeof m === 'string' && m.length > 0) : [];
+  if (!Array.isArray(models)) return [];
+  const out: RouteModelEntry[] = [];
+  for (const m of models) {
+    if (typeof m === 'string' && m.length > 0) out.push({ id: m });
+    else if (m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string' && (m as { id: string }).id.length > 0) {
+      const w = (m as { window?: unknown }).window;
+      out.push({ id: (m as { id: string }).id, ...(Number.isInteger(w) && (w as number) > 0 ? { window: w as number } : {}) });
+    }
+  }
+  return out;
+}
+
+export function routeModels(route: OverlayRoute): string[] {
+  return routeModelEntries(route).map(m => m.id);
+}
+
+/**
+ * Env for an agent on an overlay route with a listed model. Claude Code assumes a 1M window
+ * for model ids it does not recognise, so the listed window is passed as the compact window.
+ */
+export function routeLaunchEnv(agent: { route: string | null; routeModel?: string | null }): Array<[string, string]> {
+  if (!isOverlayRoute(agent.route) || !agent.routeModel) return [];
+  const entry = routeModelEntries(agent.route).find(m => m.id === agent.routeModel);
+  return entry?.window ? [['CLAUDE_CODE_AUTO_COMPACT_WINDOW', String(entry.window)]] : [];
 }
 
 export function gatewayOverlayPath(): string {

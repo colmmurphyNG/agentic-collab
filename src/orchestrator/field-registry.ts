@@ -304,7 +304,21 @@ function normalizeLaunchEnv(value: unknown): LaunchEnv | undefined {
   const env: Record<string, string> = {};
   for (const [key, raw] of Object.entries(value)) {
     if (typeof raw !== 'string') return undefined;
-    env[key] = raw;
+    env[key] = stripMatchedQuotes(raw);
   }
   return env;
+}
+
+/**
+ * The frontmatter parser keeps quotes on nested map values, so `FOO: "123"`
+ * arrives as `"123"` and would reach the shell with the quotes in it.
+ * Only a matched pair at both ends is removed.
+ */
+function stripMatchedQuotes(val: string): string {
+  if (val.length < 2) return val;
+  const first = val[0];
+  if ((first === '"' || first === "'") && val[val.length - 1] === first) {
+    return val.slice(1, -1);
+  }
+  return val;
 }

@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import {
   applyRoute, gatewayConfigured, hostConfigDir, isAgentRoute, materialiseGatewaySettings, modelFamily,
-  rewriteForGateway, routeModels, seatSettingsPath,
+  rewriteForGateway, routeLaunchEnv, routeModels, seatSettingsPath,
 } from './gateway-route.ts';
 
 // The shape of a real persona resume line, with the seat settings file and a pinned model.
@@ -230,5 +230,57 @@ describe('scripts/openrouter-key.sh (apiKeyHelper for the openrouter route)', ()
       assert.notEqual(r.status, 0);
       assert.equal(r.stdout, '');
     }
+  });
+});
+
+describe('route models with context windows', () => {
+  let dir: string;
+  let savedConfigDir: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'route-window-'));
+    savedConfigDir = process.env['AGENTIC_COLLAB_CONFIG_DIR'];
+    process.env['AGENTIC_COLLAB_CONFIG_DIR'] = dir;
+  });
+
+  afterEach(() => {
+    if (savedConfigDir === undefined) delete process.env['AGENTIC_COLLAB_CONFIG_DIR'];
+    else process.env['AGENTIC_COLLAB_CONFIG_DIR'] = savedConfigDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const write = (route: string, models: unknown) => writeFileSync(join(dir, `${route}-settings.json`), JSON.stringify({ models }));
+  const WINDOW_ENV = [['CLAUDE_CODE_AUTO_COMPACT_WINDOW', '262144']];
+
+  it('routeModels returns ids for string and object entries and skips invalid ones', () => {
+    write('openrouter', ['a/one', { id: 'b/two', window: 262144 }, { id: 'c/three' }, { window: 5 }, { id: '' }, '', 7, null]);
+    assert.deepEqual(routeModels('openrouter'), ['a/one', 'b/two', 'c/three']);
+  });
+
+  it('routeLaunchEnv returns the compact window for a listed model on an overlay route', () => {
+    write('openrouter', ['a/one', { id: 'b/two', window: 262144 }]);
+    write('gateway', [{ id: 'b/two', window: 262144 }]);
+    assert.deepEqual(routeLaunchEnv({ route: 'openrouter', routeModel: 'b/two' }), WINDOW_ENV);
+    assert.deepEqual(routeLaunchEnv({ route: 'gateway', routeModel: 'b/two' }), WINDOW_ENV);
+  });
+
+  it('routeLaunchEnv returns nothing for a seat route, no model, or an unlisted model', () => {
+    write('openrouter', [{ id: 'b/two', window: 262144 }]);
+    assert.deepEqual(routeLaunchEnv({ route: null, routeModel: 'b/two' }), []);
+    assert.deepEqual(routeLaunchEnv({ route: 'seat', routeModel: 'b/two' }), []);
+    assert.deepEqual(routeLaunchEnv({ route: 'openrouter', routeModel: null }), []);
+    assert.deepEqual(routeLaunchEnv({ route: 'openrouter' }), []);
+    assert.deepEqual(routeLaunchEnv({ route: 'openrouter', routeModel: 'z/unlisted' }), []);
+  });
+
+  it('routeLaunchEnv returns nothing for a string entry or a window that is not a positive integer', () => {
+    write('openrouter', ['a/str', { id: 'b/zero', window: 0 }, { id: 'c/neg', window: -5 }, { id: 'd/frac', window: 1.5 }, { id: 'e/text', window: '262144' }, { id: 'f/none' }]);
+    for (const m of ['a/str', 'b/zero', 'c/neg', 'd/frac', 'e/text', 'f/none']) {
+      assert.deepEqual(routeLaunchEnv({ route: 'openrouter', routeModel: m }), [], m);
+    }
+  });
+
+  it('routeLaunchEnv returns nothing when the overlay file is missing', () => {
+    assert.deepEqual(routeLaunchEnv({ route: 'openrouter', routeModel: 'b/two' }), []);
   });
 });

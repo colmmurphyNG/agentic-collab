@@ -11,7 +11,7 @@ import {
   spawnAgent, resumeAgent, suspendAgent, destroyAgent,
   reloadAgent, deliverToAgent, interruptAgent, compactAgent, killAgent, startWatchdog,
   executeCustomButton, executeIndicatorAction, normalizePipelineSteps,
-  claudeAddDirFlags, withLaunchEnv, composeHandoffBody,
+  claudeAddDirFlags, withLaunchEnv, composeHandoffBody, routeCustomButtonSteps,
   _resetLitellmKeysCacheForTesting,
   type LifecycleContext,
 } from './lifecycle.ts';
@@ -3032,5 +3032,100 @@ describe('withLaunchEnv — Seat / Gateway route', () => {
   it('leaves a seat agent launch command as written', () => {
     const cmd = withLaunchEnv(agent(null), 'claude --model claude-opus-5-5 --settings /x.json', '/p.md');
     assert.match(cmd, /--model claude-opus-5-5 --settings \/x\.json/);
+  });
+});
+
+describe('route launch env and custom button routing', () => {
+  let tmpConfigDir: string;
+  let prevConfigDir: string | undefined;
+
+  const agent = (over: Record<string, unknown> = {}) => ({
+    name: 'or-agent', engine: 'claude', route: 'openrouter', routeModel: 'moonshotai/kimi-k2.7-code', launchEnv: null, ...over,
+  }) as unknown as AgentRecord;
+  const WINDOW_KEY = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW';
+
+  before(() => {
+    tmpConfigDir = mkdtempSync(join(tmpdir(), 'route-window-launch-test-'));
+    prevConfigDir = process.env['AGENTIC_COLLAB_CONFIG_DIR'];
+    process.env['AGENTIC_COLLAB_CONFIG_DIR'] = tmpConfigDir;
+    writeFileSync(join(tmpConfigDir, 'openrouter-settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'https://openrouter.example' },
+      models: ['plain/model', { id: 'moonshotai/kimi-k2.7-code', window: 262144 }],
+    }));
+  });
+
+  after(() => {
+    rmSync(tmpConfigDir, { recursive: true, force: true });
+    if (prevConfigDir !== undefined) process.env['AGENTIC_COLLAB_CONFIG_DIR'] = prevConfigDir;
+    else delete process.env['AGENTIC_COLLAB_CONFIG_DIR'];
+  });
+
+  it('withLaunchEnv exports the route model window as the compact window', () => {
+    const cmd = withLaunchEnv(agent(), 'claude --model x', '/p.md');
+    assert.match(cmd, new RegExp(`${WINDOW_KEY}=(')?262144`));
+  });
+
+  it('withLaunchEnv lets the persona launchEnv value win over the route window', () => {
+    const cmd = withLaunchEnv(agent({ launchEnv: { [WINDOW_KEY]: '123456' } }), 'claude --model x', '/p.md');
+    assert.match(cmd, new RegExp(`${WINDOW_KEY}=(')?123456`));
+    assert.doesNotMatch(cmd, /262144/);
+    assert.equal(cmd.split(`${WINDOW_KEY}=`).length - 1, 1);
+  });
+
+  it('withLaunchEnv exports no compact window for a model without one', () => {
+    const cmd = withLaunchEnv(agent({ routeModel: 'plain/model' }), 'claude --model x', '/p.md');
+    assert.doesNotMatch(cmd, new RegExp(WINDOW_KEY));
+  });
+
+  it('routeCustomButtonSteps re-routes only the claude shell step of a pipeline', () => {
+    const claudeCmd = "claude --resume X --model 'claude-sonnet-5-5' --settings /a/b.json --effort medium";
+    const result = {
+      mode: 'pipeline' as const,
+      steps: [
+        { type: 'keystroke' as const, key: 'Escape' },
+        { type: 'shell' as const, command: '/exit' },
+        { type: 'wait' as const, ms: 100 },
+        { type: 'shell' as const, command: claudeCmd },
+      ],
+    };
+    const out = routeCustomButtonSteps(result, agent());
+    assert.equal(out.mode, 'pipeline');
+    if (out.mode !== 'pipeline') return;
+    assert.deepEqual(out.steps.slice(0, 3), result.steps.slice(0, 3));
+    const routed = (out.steps[3] as { command: string }).command;
+    assert.notEqual(routed, claudeCmd);
+    assert.ok(routed.includes(join(tmpConfigDir, 'openrouter-settings', 'or-agent.json')), routed);
+    assert.ok(routed.includes("--model 'moonshotai/kimi-k2.7-code'"), routed);
+    assert.match(routed, new RegExp(`export ${WINDOW_KEY}=`));
+    assert.ok(!routed.includes('/a/b.json'), routed);
+  });
+
+  it('routeCustomButtonSteps omits the window export when the model has none', () => {
+    const result = { mode: 'pipeline' as const, steps: [{ type: 'shell' as const, command: 'claude --resume X --settings /a/b.json' }] };
+    const out = routeCustomButtonSteps(result, agent({ routeModel: 'plain/model' }));
+    assert.ok(out.mode === 'pipeline');
+    const routed = (out.steps[0] as { command: string }).command;
+    assert.ok(routed.includes("--model 'plain/model'"), routed);
+    assert.doesNotMatch(routed, new RegExp(WINDOW_KEY));
+  });
+
+  it('routeCustomButtonSteps returns the result unchanged for a seat agent', () => {
+    const result = { mode: 'pipeline' as const, steps: [{ type: 'shell' as const, command: 'claude --resume X --settings /a/b.json' }] };
+    const copy = structuredClone(result);
+    assert.deepEqual(routeCustomButtonSteps(result, agent({ route: null })), copy);
+    assert.deepEqual(routeCustomButtonSteps(result, agent({ route: 'seat' })), copy);
+  });
+
+  it('routeCustomButtonSteps leaves a non-claude engine alone', () => {
+    const result = { mode: 'paste' as const, text: 'claude --resume X' };
+    assert.deepEqual(routeCustomButtonSteps(result, agent({ engine: 'codex' })), result);
+  });
+
+  it('routeCustomButtonSteps routes paste mode with a claude command, not other text', () => {
+    const out = routeCustomButtonSteps({ mode: 'paste', text: "claude --resume X --model 'm' --settings /a/b.json" }, agent());
+    assert.ok(out.mode === 'paste');
+    assert.ok(out.text.includes(join(tmpConfigDir, 'openrouter-settings', 'or-agent.json')), out.text);
+    assert.match(out.text, new RegExp(`export ${WINDOW_KEY}=`));
+    assert.deepEqual(routeCustomButtonSteps({ mode: 'paste', text: 'hello there' }, agent()), { mode: 'paste', text: 'hello there' });
   });
 });
