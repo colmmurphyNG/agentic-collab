@@ -63,9 +63,13 @@ export function buildActionsHtml(agent) {
     html = '<button data-action="spawn">Spawn</button><button class="danger" data-action="destroy">Destroy</button>';
   }
   if (agent.engine === 'claude' && !transitioning) {
-    html += agent.route === 'gateway'
-      ? '<button class="secondary" data-action="route/seat" title="Go back to the seat on the next restart. The conversation is kept.">Use seat</button>'
-      : '<button class="secondary" data-action="route/gateway" title="Run through the LLM gateway instead of the seat from the next restart. The conversation is kept.">Use gateway</button>';
+    const current = agent.route || 'seat';
+    html += ROUTE_BUTTONS.filter(r => r.route !== current).map(r =>
+      `<button class="secondary" data-action="route/${r.route}" title="${r.title} The conversation is kept.">${r.label}</button>`
+    ).join('');
+    if (current !== 'seat') {
+      html += `<button class="secondary" data-action="route-model" title="Pick the model this agent uses on ${esc(current)} from its next restart.">Model</button>`;
+    }
   }
   if (activeIdle) {
     // Merge custom buttons from agent record + engine config (agent takes priority)
@@ -87,6 +91,13 @@ export function buildActionsHtml(agent) {
   return html;
 }
 
+// Switching takes effect on the agent's next restart.
+const ROUTE_BUTTONS = [
+  { route: 'seat', label: 'Use seat', name: 'the seat', title: 'Go back to the seat on the next restart.' },
+  { route: 'gateway', label: 'Use gateway', name: 'the LLM gateway', title: 'Run through the LLM gateway instead of the seat from the next restart.' },
+  { route: 'openrouter', label: 'Use OpenRouter', name: 'OpenRouter', title: 'Run through OpenRouter instead of the seat from the next restart.' },
+];
+
 function buildIndicatorsHtml(indicators) {
   if (!indicators || !indicators.length) return '';
   const inner = indicators.map(ind => {
@@ -104,7 +115,8 @@ function buildIndicatorsHtml(indicators) {
 function buildMetaHtml(agent, proxies) {
   const modelStr = [agent.engine, agent.model, agent.thinking].filter(Boolean).join(' ');
   const accountSpan = agent.account ? `<span title="account: ${esc(agent.account)}">acct: ${esc(agent.account)}</span>` : '';
-  const routeSpan = agent.route === 'gateway' ? '<span title="Runs through the LLM gateway, not the seat (from its next restart)">via gateway</span>' : '';
+  const routeBadge = ROUTE_BUTTONS.find(r => r.route === agent.route && r.route !== 'seat');
+  const routeSpan = routeBadge ? `<span title="Runs through ${routeBadge.name}, not the seat (from its next restart)">via ${esc(agent.route)}${agent.routeModel ? ` · ${esc(agent.routeModel)}` : ''}</span>` : '';
   return `<span>${esc(modelStr)}</span>${accountSpan}${routeSpan}${agent.proxyId ? `<span title="proxy: ${esc(agent.proxyId)}">${esc(agent.proxyId)}${proxyWarning(agent.proxyId, proxies)}</span>` : ''}`;
 }
 

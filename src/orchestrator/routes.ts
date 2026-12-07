@@ -20,7 +20,7 @@ import { sanitizeMessage, generateMessageId } from '../shared/sanitize.ts';
 import { parseCron, nextFireAt as cronNextFireAt } from '../shared/cron.ts';
 import { getVersion, versionsMatch } from '../shared/version.ts';
 import type { LockManager } from '../shared/lock.ts';
-import { gatewayConfigured, isAgentRoute } from './gateway-route.ts';
+import { OVERLAY_ROUTES, isAgentRoute, isOverlayRoute, routeConfigured, routeModels } from './gateway-route.ts';
 import { getPersonasDir, parseFrontmatter, createPersonaAndAgent, syncSinglePersona, syncPersonasWithDiff, updateFrontmatterField, resolvePersonaPath, toHostPath } from './persona.ts';
 import {
   spawnAgent, resumeAgent, suspendAgent, destroyAgent,
@@ -2909,31 +2909,69 @@ route('PATCH', '/api/agents/:name/group', async (req, res, match, ctx) => {
   json(res, 200, { ok: true });
 });
 
-// Seat / Gateway switch. Takes effect on the agent's next launch; the session
-// id is untouched, so a resume keeps the conversation.
+// Seat / Gateway / OpenRouter switch. Takes effect on the agent's next launch; the
+// session id is untouched, so a resume keeps the conversation.
 route('POST', '/api/agents/:name/route/:target', async (_req, res, match, ctx) => {
   const name = match.pathname.groups['name']!;
   const target = match.pathname.groups['target']!;
-  if (!isAgentRoute(target)) { json(res, 400, { error: 'route must be "seat" or "gateway"' }); return; }
+  if (!isAgentRoute(target)) {
+    json(res, 400, { error: `route must be one of: seat, ${OVERLAY_ROUTES.join(', ')}` }); return;
+  }
 
   const agent = ctx.db.getAgent(name);
   if (!agent) { json(res, 404, { error: `Agent "${name}" not found` }); return; }
-  if (target === 'gateway' && agent.engine !== 'claude') {
-    json(res, 409, { error: `Only claude agents can use the gateway ("${name}" is ${agent.engine})` }); return;
+  if (isOverlayRoute(target) && agent.engine !== 'claude') {
+    json(res, 409, { error: `Only claude agents can use the ${target} route ("${name}" is ${agent.engine})` }); return;
   }
-  if (target === 'gateway' && !gatewayConfigured()) {
-    json(res, 409, { error: 'Gateway is not set up: gateway-settings.json is missing from the config dir' }); return;
+  if (isOverlayRoute(target) && !routeConfigured(target)) {
+    json(res, 409, { error: `The ${target} route is not set up: ${target}-settings.json is missing from the config dir` }); return;
   }
 
-  const route = target === 'gateway' ? 'gateway' : null;
+  const route = isOverlayRoute(target) ? target : null;
   // Frontmatter first: persona sync re-reads it, so a DB-only change would be undone.
   const personaPath = resolvePersonaPath(name);
   if (personaPath) updateFrontmatterField(personaPath, 'route', route);
-  ctx.db.updateAgentState(name, agent.state, agent.version, { route });
+  // A route model names a model on one route only, so a switch drops it.
+  const routeModel = route === agent.route ? agent.routeModel : null;
+  if (personaPath && routeModel === null) updateFrontmatterField(personaPath, 'route_model', null);
+  ctx.db.updateAgentState(name, agent.state, agent.version, { route, routeModel });
   ctx.db.logEvent(name, 'route_changed', undefined, { route: target });
 
   ctx.wss.broadcast(JSON.stringify({ type: 'agent_update', agent: ctx.db.getAgent(name) }));
   json(res, 200, { ok: true, route: target, appliesOn: 'next launch' });
+});
+
+// Models an operator may pick per agent on a route (the overlay's `models` list).
+route('GET', '/api/routes/:route/models', async (_req, res, match) => {
+  const target = match.pathname.groups['route']!;
+  if (!isOverlayRoute(target)) { json(res, 400, { error: `route must be one of: ${OVERLAY_ROUTES.join(', ')}` }); return; }
+  json(res, 200, { route: target, models: routeModels(target) });
+});
+
+// Per-agent model on an overlay route. Body: { model: string | null }; null goes back to the
+// persona model. Only models listed in the route's overlay are accepted.
+route('POST', '/api/agents/:name/route-model', async (req, res, match, ctx) => {
+  const name = match.pathname.groups['name']!;
+  const agent = ctx.db.getAgent(name);
+  if (!agent) { json(res, 404, { error: `Agent "${name}" not found` }); return; }
+  if (!isOverlayRoute(agent.route)) {
+    json(res, 409, { error: `"${name}" is on the seat; switch it to a route before picking a route model` }); return;
+  }
+  let body: unknown;
+  try { body = await readJson(req); } catch { json(res, 400, { error: 'body must be JSON: { "model": string | null }' }); return; }
+  const model = (body as { model?: unknown } | null)?.model ?? null;
+  if (model !== null && typeof model !== 'string') { json(res, 400, { error: 'model must be a string or null' }); return; }
+  if (model !== null && !routeModels(agent.route).includes(model)) {
+    json(res, 400, { error: `"${model}" is not in the ${agent.route} models list (${agent.route}-settings.json)` }); return;
+  }
+
+  const personaPath = resolvePersonaPath(name);
+  if (personaPath) updateFrontmatterField(personaPath, 'route_model', model);
+  ctx.db.updateAgentState(name, agent.state, agent.version, { routeModel: model });
+  ctx.db.logEvent(name, 'route_model_changed', undefined, { route: agent.route, model });
+
+  ctx.wss.broadcast(JSON.stringify({ type: 'agent_update', agent: ctx.db.getAgent(name) }));
+  json(res, 200, { ok: true, model, appliesOn: 'next launch' });
 });
 
 // ── Orchestrator Control ──

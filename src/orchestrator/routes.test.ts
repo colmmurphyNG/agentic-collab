@@ -199,8 +199,8 @@ describe('API Routes', () => {
       else delete process.env['AGENTIC_COLLAB_CONFIG_DIR'];
     });
 
-    it('rejects a target other than seat or gateway', async () => {
-      const { status } = await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+    it('rejects a target that is not a known route', async () => {
+      const { status } = await api('POST', '/api/agents/api-agent-grouped/route/bedrock');
       assert.equal(status, 400);
     });
 
@@ -226,6 +226,53 @@ describe('API Routes', () => {
 
       const off = await api('POST', '/api/agents/api-agent-grouped/route/seat');
       assert.equal(off.status, 200);
+      ({ data: agent } = await api('GET', '/api/agents/api-agent-grouped'));
+      assert.equal((agent as Record<string, unknown>).route, null);
+    });
+
+    it('lists route models and sets a per-agent model only from that list, dropping it on a route switch', async () => {
+      writeFileSync(join(gwDir, 'openrouter-settings.json'), JSON.stringify({ models: ['moonshotai/kimi-k2.7-code', '~deepseek/deepseek-flash-latest'] }));
+      const list = await api('GET', '/api/routes/openrouter/models');
+      assert.deepEqual((list.data as Record<string, unknown>).models, ['moonshotai/kimi-k2.7-code', '~deepseek/deepseek-flash-latest']);
+      assert.equal((await api('GET', '/api/routes/seat/models')).status, 400);
+
+      await api('POST', '/api/agents/api-agent-grouped/route/seat');
+      const onSeat = await api('POST', '/api/agents/api-agent-grouped/route-model', { model: 'moonshotai/kimi-k2.7-code' });
+      assert.equal(onSeat.status, 409);
+
+      await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+      assert.equal((await api('POST', '/api/agents/api-agent-grouped/route-model', { model: 'openai/not-listed' })).status, 400);
+      assert.equal((await api('POST', '/api/agents/api-agent-grouped/route-model', { model: 42 })).status, 400);
+      const set = await api('POST', '/api/agents/api-agent-grouped/route-model', { model: '~deepseek/deepseek-flash-latest' });
+      assert.equal(set.status, 200);
+      let { data: agent } = await api('GET', '/api/agents/api-agent-grouped');
+      assert.equal((agent as Record<string, unknown>).routeModel, '~deepseek/deepseek-flash-latest');
+
+      await api('POST', '/api/agents/api-agent-grouped/route/gateway');
+      ({ data: agent } = await api('GET', '/api/agents/api-agent-grouped'));
+      assert.equal((agent as Record<string, unknown>).routeModel, null);
+
+      await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+      await api('POST', '/api/agents/api-agent-grouped/route-model', { model: 'moonshotai/kimi-k2.7-code' });
+      assert.equal((await api('POST', '/api/agents/api-agent-grouped/route-model', { model: null })).status, 200);
+      ({ data: agent } = await api('GET', '/api/agents/api-agent-grouped'));
+      assert.equal((agent as Record<string, unknown>).routeModel, null);
+      await api('POST', '/api/agents/api-agent-grouped/route/seat');
+      rmSync(join(gwDir, 'openrouter-settings.json'));
+    });
+
+    it('refuses openrouter until openrouter-settings.json exists, then switches to it', async () => {
+      const refused = await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+      assert.equal(refused.status, 409);
+      assert.match(String((refused.data as Record<string, unknown>).error), /openrouter-settings\.json/);
+
+      writeFileSync(join(gwDir, 'openrouter-settings.json'), '{}');
+      const on = await api('POST', '/api/agents/api-agent-grouped/route/openrouter');
+      assert.equal(on.status, 200);
+      let { data: agent } = await api('GET', '/api/agents/api-agent-grouped');
+      assert.equal((agent as Record<string, unknown>).route, 'openrouter');
+
+      await api('POST', '/api/agents/api-agent-grouped/route/seat');
       ({ data: agent } = await api('GET', '/api/agents/api-agent-grouped'));
       assert.equal((agent as Record<string, unknown>).route, null);
     });

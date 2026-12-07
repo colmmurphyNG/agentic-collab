@@ -517,6 +517,7 @@ export class Database {
     spawnCount: number;
     agentGroup: string | null;
     route: string | null;
+    routeModel: string | null;
     launchEnv: LaunchEnv | null;
   }>): AgentRecord {
     const agent = this.getAgent(name);

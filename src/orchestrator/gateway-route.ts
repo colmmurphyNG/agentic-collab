@@ -1,8 +1,8 @@
 /**
- * Seat / Gateway routing for claude agents.
+ * Seat / Gateway / OpenRouter routing for claude agents.
  *
- * An agent whose `route` is 'gateway' launches through the LLM gateway instead
- * of the operator's seat. The persona's launch command stays written for the
+ * An agent whose `route` is not 'seat' launches through that route's endpoint
+ * (the LLM gateway, or OpenRouter direct) instead of the operator's seat. The persona's launch command stays written for the
  * seat; on spawn/resume/reload the command is rewritten:
  *
  *   - `--settings <file>` points at a per-agent file that is the seat settings
@@ -12,8 +12,8 @@
  *     Claude Code resolves through the overlay's ANTHROPIC_DEFAULT_*_MODEL env,
  *     so the gateway's model ids live in config rather than here.
  *
- * The overlay is `<config-dir>/gateway-settings.json`. Without it the gateway
- * cannot be selected, and an agent already set to it launches on the seat.
+ * Each route's overlay is `<config-dir>/<route>-settings.json`. Without it the
+ * route cannot be selected, and an agent already set to it launches on the seat.
  * The session id is untouched, so the conversation carries across a switch.
  */
 
@@ -21,10 +21,17 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { shellQuote } from '../shared/utils.ts';
 
-export type AgentRoute = 'seat' | 'gateway';
+/** Routes that launch through an overlay settings file; 'seat' is the absence of one. */
+export const OVERLAY_ROUTES = ['gateway', 'openrouter'] as const;
+export type OverlayRoute = typeof OVERLAY_ROUTES[number];
+export type AgentRoute = 'seat' | OverlayRoute;
+
+export function isOverlayRoute(value: unknown): value is OverlayRoute {
+  return (OVERLAY_ROUTES as readonly unknown[]).includes(value);
+}
 
 export function isAgentRoute(value: unknown): value is AgentRoute {
-  return value === 'seat' || value === 'gateway';
+  return value === 'seat' || isOverlayRoute(value);
 }
 
 /** Config dir as the orchestrator sees it (the container side of the bind mount). */
@@ -52,12 +59,29 @@ function toContainerConfigPath(hostPath: string): string | null {
   return null;
 }
 
+export function routeOverlayPath(route: OverlayRoute): string {
+  return join(containerConfigDir(), `${route}-settings.json`);
+}
+
+export function routeConfigured(route: OverlayRoute): boolean {
+  return existsSync(routeOverlayPath(route));
+}
+
+/**
+ * Models an operator may pick per agent on a route: the overlay's `models` list.
+ * Conductor reads it; it is stripped before the overlay reaches Claude Code.
+ */
+export function routeModels(route: OverlayRoute): string[] {
+  const models = readJsonObject(routeOverlayPath(route))?.['models'];
+  return Array.isArray(models) ? models.filter((m): m is string => typeof m === 'string' && m.length > 0) : [];
+}
+
 export function gatewayOverlayPath(): string {
-  return join(containerConfigDir(), 'gateway-settings.json');
+  return routeOverlayPath('gateway');
 }
 
 export function gatewayConfigured(): boolean {
-  return existsSync(gatewayOverlayPath());
+  return routeConfigured('gateway');
 }
 
 type Settings = Record<string, unknown> & { env?: Record<string, string> };
@@ -98,14 +122,21 @@ export function modelFamily(model: string): 'opus' | 'sonnet' | 'haiku' | null {
 
 /**
  * Rewrite a seat launch command for the gateway. Pure: no filesystem access.
- * Returns the command unchanged when it does not launch claude.
+ * Returns the command unchanged when it does not launch claude. With a model,
+ * `--model` is set to that id instead of the family alias.
  */
-export function rewriteForGateway(cmd: string, gatewaySettingsPath: string): string {
+export function rewriteForGateway(cmd: string, gatewaySettingsPath: string, model?: string | null): string {
   if (!/(^|[\s;&|])claude(\s|$)/.test(cmd)) return cmd;
   const settingsArg = `--settings ${shellQuote(gatewaySettingsPath)}`;
   let out = SETTINGS_FLAG.test(cmd)
     ? cmd.replace(SETTINGS_FLAG, () => settingsArg)
     : cmd.replace(/(^|[\s;&|])claude(?=\s|$)/, (m) => `${m} ${settingsArg}`);
+  if (model) {
+    const modelArg = `--model ${shellQuote(model)}`;
+    return MODEL_FLAG.test(out)
+      ? out.replace(MODEL_FLAG, () => modelArg)
+      : out.replace(/(^|[\s;&|])claude(?=\s|$)/, (m) => `${m} ${modelArg}`);
+  }
   out = out.replace(MODEL_FLAG, (whole, token: string) => {
     const family = modelFamily(unquote(token));
     return family ? `--model ${family}` : whole;
@@ -114,33 +145,35 @@ export function rewriteForGateway(cmd: string, gatewaySettingsPath: string): str
 }
 
 /**
- * Write the agent's merged gateway settings file and return its host path, or
+ * Write the agent's merged settings file for a route and return its host path, or
  * null when no overlay is configured. The seat file is read only if it lives
  * under the config dir (the only host directory the orchestrator can see).
  */
-export function materialiseGatewaySettings(agentName: string, cmd: string): string | null {
-  const overlay = readJsonObject(gatewayOverlayPath());
+export function materialiseGatewaySettings(agentName: string, cmd: string, route: OverlayRoute = 'gateway'): string | null {
+  const overlay = readJsonObject(routeOverlayPath(route));
   if (!overlay) return null;
 
   const seatHostPath = seatSettingsPath(cmd);
   const seatReadable = seatHostPath ? toContainerConfigPath(seatHostPath) : null;
   const seat = seatReadable ? readJsonObject(seatReadable) ?? {} : {};
 
-  const merged: Settings = { ...seat, ...overlay, env: { ...(seat.env ?? {}), ...(overlay.env ?? {}) } };
+  const { models: _models, ...overlaySettings } = overlay;
+  const merged: Settings = { ...seat, ...overlaySettings, env: { ...(seat.env ?? {}), ...(overlay.env ?? {}) } };
 
-  const dir = join(containerConfigDir(), 'gateway-settings');
+  const dirName = `${route}-settings`;
+  const dir = join(containerConfigDir(), dirName);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, `${agentName}.json`), JSON.stringify(merged, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-  return join(hostConfigDir(), 'gateway-settings', `${agentName}.json`);
+  return join(hostConfigDir(), dirName, `${agentName}.json`);
 }
 
 /** Apply the agent's route to a launch command. Seat, non-claude and unconfigured are pass-through. */
-export function applyRoute(agent: { name: string; engine: string; route: string | null }, cmd: string): string {
-  if (agent.route !== 'gateway' || agent.engine !== 'claude') return cmd;
-  const settingsPath = materialiseGatewaySettings(agent.name, cmd);
+export function applyRoute(agent: { name: string; engine: string; route: string | null; routeModel?: string | null }, cmd: string): string {
+  if (!isOverlayRoute(agent.route) || agent.engine !== 'claude') return cmd;
+  const settingsPath = materialiseGatewaySettings(agent.name, cmd, agent.route);
   if (!settingsPath) {
-    console.warn(`[gateway-route] ${agent.name}: route is gateway but ${gatewayOverlayPath()} is missing or invalid; launching on the seat`);
+    console.warn(`[gateway-route] ${agent.name}: route is ${agent.route} but ${routeOverlayPath(agent.route)} is missing or invalid; launching on the seat`);
     return cmd;
   }
-  return rewriteForGateway(cmd, settingsPath);
+  return rewriteForGateway(cmd, settingsPath, agent.routeModel);
 }

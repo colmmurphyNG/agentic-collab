@@ -116,6 +116,7 @@ export const CONFIG_FIELDS: readonly FieldDef[] = [
   { name: 'indicators',         column: 'indicators',            personaKey: 'indicators',            kind: 'json',   nested: false, upsertable: true,  createOnly: false, serialize: serializeIndicators },
   { name: 'icon',               column: 'icon',                  personaKey: 'icon',                  kind: 'scalar', nested: false, upsertable: true,  createOnly: false },
   { name: 'route',              column: 'route',                 personaKey: 'route',                 kind: 'scalar', nested: false, upsertable: true,  createOnly: false },
+  { name: 'routeModel',         column: 'route_model',           personaKey: 'route_model',           kind: 'scalar', nested: false, upsertable: true,  createOnly: false },
 ];
 
 // ── Derived Utilities ──

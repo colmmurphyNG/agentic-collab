@@ -9,7 +9,7 @@
  */
 
 import { state, authHeaders } from '/dashboard/assets/state.ts';
-import { esc, showToast, confirmAction } from '/dashboard/assets/utils.ts';
+import { esc, showToast, confirmAction, chooseOption } from '/dashboard/assets/utils.ts';
 
 // ── Dependencies injected via setup() ──
 let _handleAuthError = () => {};
@@ -23,7 +23,7 @@ export function setup({ handleAuthError, selectAgent }) {
 // ── Constants ──
 
 const DESTRUCTIVE_ACTIONS = new Set(['kill', 'destroy', 'reload', 'recycle']);
-const ACTION_LABELS = { kill: 'Kill', destroy: 'Destroy', exit: 'Exit', resume: 'Resume', interrupt: 'Interrupt', compact: 'Compact', spawn: 'Spawn', reload: 'Reload', recycle: 'Recycle', unwedge: 'Unwedge', 'route/gateway': 'Gateway from next restart', 'route/seat': 'Seat from next restart' };
+const ACTION_LABELS = { kill: 'Kill', destroy: 'Destroy', exit: 'Exit', resume: 'Resume', interrupt: 'Interrupt', compact: 'Compact', spawn: 'Spawn', reload: 'Reload', recycle: 'Recycle', unwedge: 'Unwedge', 'route/gateway': 'Gateway from next restart', 'route/openrouter': 'OpenRouter from next restart', 'route/seat': 'Seat from next restart' };
 
 const ENGINE_TEMPLATES = {
   claude: `---
@@ -139,6 +139,7 @@ You are a specialist agent. Describe your role and responsibilities here.
 // ── Agent Actions ──
 
 export async function agentAction(name, act) {
+  if (act === 'route-model') { await pickRouteModel(name); return; }
   if (DESTRUCTIVE_ACTIONS.has(act)) {
     const prompt = act === 'recycle'
       ? `Recycle agent "${name}"? Writes a handoff snapshot, kills the session, then spawns fresh with a new SESSION_ID. Context is wiped; DB row and persona file are preserved.`
@@ -166,6 +167,34 @@ export async function agentAction(name, act) {
   } catch (err) {
     console.error(`Action ${act} failed:`, err);
     showToast(`Action "${act}" failed — network error`, 'error');
+  }
+}
+
+// Lists the route's models (its settings file) and saves the pick; applies at next restart.
+async function pickRouteModel(name) {
+  const agent = state.agents.find(a => a.name === name);
+  const route = agent?.route;
+  if (!route || route === 'seat') { showToast(`"${name}" is on the seat; pick a route first`, 'error'); return; }
+  try {
+    const listRes = await fetch(`/api/routes/${encodeURIComponent(route)}/models`, { headers: authHeaders() });
+    if (listRes.status === 401) { _handleAuthError(); return; }
+    const { models = [] } = await listRes.json();
+    if (!models.length) { showToast(`No models listed in ${route}-settings.json`, 'error'); return; }
+    const options = [{ value: null, label: 'Persona default' }, ...models.map(m => ({ value: m, label: m }))];
+    const model = await chooseOption(`Model for "${name}" on ${route}, from its next restart:`, options, agent.routeModel ?? null);
+    if (model === undefined) return;
+    const res = await fetch(`/api/agents/${encodeURIComponent(name)}/route-model`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model }),
+    });
+    if (res.status === 401) { _handleAuthError(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(body.error || `Model change failed (HTTP ${res.status})`, 'error'); return; }
+    showToast(`${name}: ${model ?? 'persona default'} from next restart`, 'success');
+  } catch (err) {
+    console.error('Model pick failed:', err);
+    showToast('Model change failed — network error', 'error');
   }
 }
 

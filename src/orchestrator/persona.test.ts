@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync, realpathSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readFileSync } from 'node:fs';
-import { resolvePersonaPath, loadPersona, composeSystemPrompt, parseFrontmatter, scanPersonas, syncSinglePersona, syncPersonasToDb, syncPersonasWithDiff, createPersonaAndAgent, toHostPath, serializeHookValue, deserializeHookValue } from './persona.ts';
+import { resolvePersonaPath, loadPersona, composeSystemPrompt, parseFrontmatter, updateFrontmatterField, scanPersonas, syncSinglePersona, syncPersonasToDb, syncPersonasWithDiff, createPersonaAndAgent, toHostPath, serializeHookValue, deserializeHookValue } from './persona.ts';
 import { Database } from './database.ts';
 
 describe('Persona', () => {
@@ -183,6 +183,18 @@ describe('Persona', () => {
       assert.equal(frontmatter['cwd'], '/tmp');
       assert.ok(body.includes('# Agent'));
       assert.ok(body.includes('Body text.'));
+    });
+
+    it('keeps a route_model that starts with ~ as a string through write and read', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'route-model-'));
+      const file = join(dir, 'p.md');
+      writeFileSync(file, '---\nengine: claude\nroute: openrouter\n---\nbody\n');
+      updateFrontmatterField(file, 'route_model', '~deepseek/deepseek-flash-latest');
+      const { frontmatter } = parseFrontmatter(readFileSync(file, 'utf-8'));
+      assert.equal(frontmatter['route_model'], '~deepseek/deepseek-flash-latest');
+      updateFrontmatterField(file, 'route_model', null);
+      assert.equal(parseFrontmatter(readFileSync(file, 'utf-8')).frontmatter['route_model'], undefined);
+      rmSync(dir, { recursive: true });
     });
 
     it('returns empty frontmatter for files without delimiters', () => {

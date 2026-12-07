@@ -111,6 +111,38 @@ export function confirmAction(message) {
   });
 }
 
+/**
+ * Ask the operator to pick one option. Resolves to the chosen value, or undefined on cancel.
+ * Each option is { value, label }; value may be null (e.g. "use the persona default").
+ */
+export function chooseOption(message, options, current) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    const opts = options.map((o, i) =>
+      `<option value="${i}"${o.value === current ? ' selected' : ''}>${esc(o.label)}</option>`
+    ).join('');
+    overlay.innerHTML = `
+      <div class="confirm-box">
+        <p>${esc(message)}</p>
+        <select class="choose-select">${opts}</select>
+        <div class="actions">
+          <button class="cancel-btn">Cancel</button>
+          <button class="danger-btn">Choose</button>
+        </div>
+      </div>
+    `;
+    const select = overlay.querySelector('.choose-select');
+    overlay.querySelector('.cancel-btn').onclick = () => { overlay.remove(); resolve(undefined); };
+    overlay.querySelector('.danger-btn').onclick = () => { overlay.remove(); resolve(options[Number(select.value)].value); };
+    overlay.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { overlay.remove(); resolve(undefined); }
+    });
+    document.body.appendChild(overlay);
+    select.focus();
+  });
+}
+
 // ── Markdown ──
 
 /**
