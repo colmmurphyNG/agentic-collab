@@ -179,7 +179,8 @@ export type AgentRecord = {
   agentGroup: string | null; // grouping label from persona frontmatter
   launchEnv: LaunchEnv | null; // launch-time env injected on spawn/resume/reload
   account: string | null; // named credential account for HOME isolation
-  route: string | null; // 'gateway' sends the agent through the LLM gateway on its next launch; null = seat
+  route: string | null; // 'gateway' | 'openrouter' sends the agent through that route on its next launch; null = seat
+  routeModel: string | null; // model id used on an overlay route instead of the persona model; null = persona model
   sortOrder: number; // manual ordering within group
   /** Hook value for starting the agent (preset/file/inline). */
   hookStart: string | null;

@@ -167,7 +167,7 @@ describe('field-registry', () => {
         'engine', 'model', 'thinking', 'cwd', 'persona', 'permissions',
         'proxy_id', 'agent_group', 'account', 'launch_env',
         'hook_start', 'hook_resume', 'hook_compact', 'hook_exit',
-        'hook_interrupt', 'hook_reload', 'hook_submit', 'custom_buttons', 'indicators', 'icon', 'route',
+        'hook_interrupt', 'hook_reload', 'hook_submit', 'custom_buttons', 'indicators', 'icon', 'route', 'route_model',
       ];
       assert.deepEqual(cols, expected);
     });
@@ -185,7 +185,7 @@ describe('field-registry', () => {
         'engine', 'model', 'thinking', 'cwd', 'persona', 'permissions',
         'agent_group', 'account', 'launch_env',
         'hook_start', 'hook_resume', 'hook_compact', 'hook_exit',
-        'hook_interrupt', 'hook_reload', 'hook_submit', 'custom_buttons', 'indicators', 'icon', 'route',
+        'hook_interrupt', 'hook_reload', 'hook_submit', 'custom_buttons', 'indicators', 'icon', 'route', 'route_model',
       ];
       assert.deepEqual(cols, expected);
     });

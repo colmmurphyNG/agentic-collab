@@ -67,6 +67,15 @@ export function routeConfigured(route: OverlayRoute): boolean {
   return existsSync(routeOverlayPath(route));
 }
 
+/**
+ * Models an operator may pick per agent on a route: the overlay's `models` list.
+ * Conductor reads it; it is stripped before the overlay reaches Claude Code.
+ */
+export function routeModels(route: OverlayRoute): string[] {
+  const models = readJsonObject(routeOverlayPath(route))?.['models'];
+  return Array.isArray(models) ? models.filter((m): m is string => typeof m === 'string' && m.length > 0) : [];
+}
+
 export function gatewayOverlayPath(): string {
   return routeOverlayPath('gateway');
 }
@@ -113,14 +122,21 @@ export function modelFamily(model: string): 'opus' | 'sonnet' | 'haiku' | null {
 
 /**
  * Rewrite a seat launch command for the gateway. Pure: no filesystem access.
- * Returns the command unchanged when it does not launch claude.
+ * Returns the command unchanged when it does not launch claude. With a model,
+ * `--model` is set to that id instead of the family alias.
  */
-export function rewriteForGateway(cmd: string, gatewaySettingsPath: string): string {
+export function rewriteForGateway(cmd: string, gatewaySettingsPath: string, model?: string | null): string {
   if (!/(^|[\s;&|])claude(\s|$)/.test(cmd)) return cmd;
   const settingsArg = `--settings ${shellQuote(gatewaySettingsPath)}`;
   let out = SETTINGS_FLAG.test(cmd)
     ? cmd.replace(SETTINGS_FLAG, () => settingsArg)
     : cmd.replace(/(^|[\s;&|])claude(?=\s|$)/, (m) => `${m} ${settingsArg}`);
+  if (model) {
+    const modelArg = `--model ${shellQuote(model)}`;
+    return MODEL_FLAG.test(out)
+      ? out.replace(MODEL_FLAG, () => modelArg)
+      : out.replace(/(^|[\s;&|])claude(?=\s|$)/, (m) => `${m} ${modelArg}`);
+  }
   out = out.replace(MODEL_FLAG, (whole, token: string) => {
     const family = modelFamily(unquote(token));
     return family ? `--model ${family}` : whole;
@@ -141,7 +157,8 @@ export function materialiseGatewaySettings(agentName: string, cmd: string, route
   const seatReadable = seatHostPath ? toContainerConfigPath(seatHostPath) : null;
   const seat = seatReadable ? readJsonObject(seatReadable) ?? {} : {};
 
-  const merged: Settings = { ...seat, ...overlay, env: { ...(seat.env ?? {}), ...(overlay.env ?? {}) } };
+  const { models: _models, ...overlaySettings } = overlay;
+  const merged: Settings = { ...seat, ...overlaySettings, env: { ...(seat.env ?? {}), ...(overlay.env ?? {}) } };
 
   const dirName = `${route}-settings`;
   const dir = join(containerConfigDir(), dirName);
@@ -151,12 +168,12 @@ export function materialiseGatewaySettings(agentName: string, cmd: string, route
 }
 
 /** Apply the agent's route to a launch command. Seat, non-claude and unconfigured are pass-through. */
-export function applyRoute(agent: { name: string; engine: string; route: string | null }, cmd: string): string {
+export function applyRoute(agent: { name: string; engine: string; route: string | null; routeModel?: string | null }, cmd: string): string {
   if (!isOverlayRoute(agent.route) || agent.engine !== 'claude') return cmd;
   const settingsPath = materialiseGatewaySettings(agent.name, cmd, agent.route);
   if (!settingsPath) {
     console.warn(`[gateway-route] ${agent.name}: route is ${agent.route} but ${routeOverlayPath(agent.route)} is missing or invalid; launching on the seat`);
     return cmd;
   }
-  return rewriteForGateway(cmd, settingsPath);
+  return rewriteForGateway(cmd, settingsPath, agent.routeModel);
 }

@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import {
   applyRoute, gatewayConfigured, hostConfigDir, isAgentRoute, materialiseGatewaySettings, modelFamily,
-  rewriteForGateway, seatSettingsPath,
+  rewriteForGateway, routeModels, seatSettingsPath,
 } from './gateway-route.ts';
 
 // The shape of a real persona resume line, with the seat settings file and a pinned model.
@@ -75,6 +75,12 @@ describe('rewriteForGateway', () => {
   it('does not treat a word containing "claude" as the claude command', () => {
     const cmd = 'claude-code-helper --settings /s.json';
     assert.equal(rewriteForGateway(cmd, '/g.json'), cmd);
+  });
+});
+
+describe('rewriteForGateway with a route model', () => {
+  it('adds --model when the launch line has none', () => {
+    assert.equal(rewriteForGateway('claude -p x', '/g.json', 'moonshotai/kimi-k2.7-code'), "claude --model 'moonshotai/kimi-k2.7-code' --settings '/g.json' -p x");
   });
 });
 
@@ -176,6 +182,19 @@ describe('gateway settings on disk', () => {
       assert.match(out, /--model haiku /);
       assert.deepEqual(JSON.parse(readFileSync(path, 'utf-8')), orOverlay);
       assert.equal(existsSync(join(dir, 'gateway-settings', 'drone.json')), false);
+    });
+
+    it('uses the per-agent route model instead of the family alias, and keeps the models list out of the settings', () => {
+      const orOverlay = { models: ['moonshotai/kimi-k2.7-code', '~deepseek/deepseek-flash-latest', 7], env: { ANTHROPIC_BASE_URL: 'https://openrouter.ai/api' } };
+      writeFileSync(join(dir, 'openrouter-settings.json'), JSON.stringify(orOverlay));
+      assert.deepEqual(routeModels('openrouter'), ['moonshotai/kimi-k2.7-code', '~deepseek/deepseek-flash-latest']);
+      assert.deepEqual(routeModels('gateway'), []);
+
+      const out = applyRoute({ name: 'drone', engine: 'claude', route: 'openrouter', routeModel: '~deepseek/deepseek-flash-latest' }, SEAT_CMD);
+      assert.match(out, /--model '~deepseek\/deepseek-flash-latest' /);
+      assert.doesNotMatch(out, /claude-haiku-4-5|--model haiku/);
+      const written = JSON.parse(readFileSync(join(dir, 'openrouter-settings', 'drone.json'), 'utf-8'));
+      assert.equal('models' in written, false);
     });
 
     it('launches an openrouter agent on the seat when only the gateway is set up', () => {

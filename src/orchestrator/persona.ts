@@ -41,8 +41,10 @@ export type PersonaFrontmatter = {
   group?: string;
   /** Named credential account for per-agent HOME isolation. */
   account?: string;
-  /** 'gateway' launches the agent through the LLM gateway instead of the seat. */
+  /** 'gateway' or 'openrouter' launches the agent through that route instead of the seat. */
   route?: string;
+  /** Model id for an overlay route (e.g. an OpenRouter slug), replacing the persona model there. */
+  route_model?: string;
   /** Launch-time environment variables injected on spawn/resume/reload. */
   env?: LaunchEnv;
   /** Hook value for starting the agent. String (legacy) or structured object. */
