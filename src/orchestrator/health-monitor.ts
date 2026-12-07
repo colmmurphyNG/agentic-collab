@@ -189,6 +189,8 @@ export class HealthMonitor {
    * huge prompt right after spawn).
    */
   private readonly lastAutoRecycleAt = new Map<string, number>();
+  /** Last skip reason logged per agent, so an over-limit agent logs once per reason, not every poll. */
+  private readonly recycleSkipReason = new Map<string, string>();
   /**
    * Context-percentage threshold that triggers an auto-recycle. Above this,
    * the agent is destroyed + respawned with a fresh SESSION_ID, with the
@@ -823,6 +825,7 @@ export class HealthMonitor {
     }
     if (!reached) {
       this.recycleNudged.delete(agent.name);
+      this.recycleSkipReason.delete(agent.name);
       return;
     }
     const lastAt = this.lastAutoRecycleAt.get(agent.name) ?? 0;
@@ -832,20 +835,36 @@ export class HealthMonitor {
       if (agent.state === 'active' && sinceLast >= HealthMonitor.AUTO_RECYCLE_COOLDOWN_MS) {
         this.maybeSendRecycleNudge(agent.name, contextPct, threshold);
       }
+      const changed = this.lastActivityDetected.get(agent.name);
+      const seen = changed === undefined ? 'no screen change seen since restart' : `last screen change ${formatAgo(Date.now() - changed)} ago`;
+      this.logRecycleSkip(agent.name, `state=${agent.state}`, `ctx=${contextPct}% ≥ ${thresholdLabel}, ${seen}`);
       return;
     }
     if (sinceLast < HealthMonitor.AUTO_RECYCLE_COOLDOWN_MS) {
       // Don't spam — cool-down still active
+      const left = HealthMonitor.AUTO_RECYCLE_COOLDOWN_MS - sinceLast;
+      this.logRecycleSkip(agent.name, 'cooldown', `ctx=${contextPct}% ≥ ${thresholdLabel}, ${formatAgo(left)} of cooldown left`);
       return;
     }
     this.lastAutoRecycleAt.set(agent.name, Date.now());
     this.recycleNudged.delete(agent.name);
+    this.recycleSkipReason.delete(agent.name);
     console.log(
       `[health] ${agent.name}: auto-recycle triggered (ctx=${contextPct}% ≥ ${thresholdLabel}, state=idle)`,
     );
     this.db.logEvent(agent.name, 'auto_recycle_triggered', undefined, { contextPct });
     // Fire-and-forget; recycleAgent handles its own locking + failure paths.
     void this.runAutoRecycle(agent.name);
+  }
+
+  /**
+   * Log why an agent over its restart point was not recycled. The poll runs
+   * every few seconds, so a line is printed only when the reason changes.
+   */
+  private logRecycleSkip(agentName: string, reason: string, detail: string): void {
+    if (this.recycleSkipReason.get(agentName) === reason) return;
+    this.recycleSkipReason.set(agentName, reason);
+    console.log(`[health] ${agentName}: over restart point but not recycled (${reason}): ${detail}`);
   }
 
   /** Token count at which the token rule fires, or null when that rule does not apply to this agent. */
@@ -1537,6 +1556,12 @@ export function parseTokenCount(raw: string | undefined): number {
 
 function formatTokensK(tokens: number): string {
   return `${Math.round(tokens / 1000)}k`;
+}
+
+/** Whole minutes for a duration, or seconds under a minute. */
+export function formatAgo(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.round(s / 60)}min`;
 }
 
 /**
