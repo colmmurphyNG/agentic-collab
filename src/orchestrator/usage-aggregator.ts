@@ -15,8 +15,8 @@
  * unreachable, the previous cache is returned with a `stale` flag.
  */
 
-import { readFileSync } from 'node:fs';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /** Per-million-token pricing in USD. Public Anthropic pricing as of 2026-05. */
@@ -199,7 +199,7 @@ export class UsageAggregator {
 
   private async doRefresh(): Promise<UsageAggregate> {
     try {
-      const result = this.walkJsonls();
+      const result = await this.walkJsonls();
       this.cached = result;
       return result;
     } catch (e) {
@@ -210,8 +210,12 @@ export class UsageAggregator {
     }
   }
 
-  /** Synchronous JSONL walk. Cheap enough to run in-process — ~3-5s on 378 files. */
-  private walkJsonls(): UsageAggregate {
+  /**
+   * Transcripts are append-only, so a file last modified before the window
+   * cannot hold an in-window event and is skipped unread. Reads are async and
+   * the loop yields between files so a large walk never freezes the HTTP server.
+   */
+  private async walkJsonls(): Promise<UsageAggregate> {
     if (!existsSync(this.jsonlDir)) {
       throw new Error(`JSONL dir not found: ${this.jsonlDir}`);
     }
@@ -251,7 +255,8 @@ export class UsageAggregator {
         const fp = join(slugDir, fn);
         let content: string;
         try {
-          content = readFileSync(fp, 'utf-8');
+          if (statSync(fp).mtimeMs < cutoffMs) continue;
+          content = await readFile(fp, 'utf-8');
         } catch { continue; }
 
         const sessionId = fn.replace(/\.jsonl$/, '');
