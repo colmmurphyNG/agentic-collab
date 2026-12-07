@@ -171,6 +171,41 @@ describe('HealthMonitor', () => {
     assert.deepEqual(recycled, ['z-early'], 'an agent without an override keeps the global threshold');
   });
 
+  it('auto-recycle logs why an over-limit agent was skipped, once per reason', () => {
+    db.createAgent({ name: 'z-skip', engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
+    const rec = db.getAgent('z-skip')!;
+    db.updateAgentState('z-skip', 'active', rec.version, { tmuxSession: 'agent-z-skip', proxyId: 'p1' });
+
+    const monitor = makeMonitor({});
+    (monitor as unknown as { runAutoRecycle(name: string): Promise<void> }).runAutoRecycle = async () => {};
+    (monitor as unknown as { recycleNudgeEnabled: boolean }).recycleNudgeEnabled = false;
+    (monitor as unknown as { lastActivityDetected: Map<string, number> })
+      .lastActivityDetected.set('z-skip', Date.now() - 5 * 60_000);
+
+    const lines: string[] = [];
+    const realLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+      const active = db.getAgent('z-skip')!;
+      monitor.maybeTriggerAutoRecycle(active, 95);
+      monitor.maybeTriggerAutoRecycle(active, 96);
+      const skips = () => lines.filter(l => l.includes('z-skip: over restart point but not recycled'));
+      assert.equal(skips().length, 1, 'repeat polls with the same reason log once');
+      assert.match(skips()[0]!, /\(state=active\).*ctx=95% ≥ 92%.*last screen change 5min ago/);
+
+      monitor.maybeTriggerAutoRecycle({ ...active, state: 'idle' }, 95); // fires, starts cooldown
+      monitor.maybeTriggerAutoRecycle({ ...active, state: 'idle' }, 95);
+      assert.equal(skips().length, 2, 'a new reason logs again');
+      assert.match(skips()[1]!, /\(cooldown\).*30min of cooldown left/);
+
+      monitor.maybeTriggerAutoRecycle(active, 10); // drops below: reason resets
+      monitor.maybeTriggerAutoRecycle(active, 95);
+      assert.equal(skips().length, 3, 'crossing the limit again logs again');
+    } finally {
+      console.log = realLog;
+    }
+  });
+
   it('describeRecycleConfig reports the threshold and overrides in force', () => {
     const monitor = makeMonitor({});
     assert.match(monitor.describeRecycleConfig(), /overrides: none$/);
