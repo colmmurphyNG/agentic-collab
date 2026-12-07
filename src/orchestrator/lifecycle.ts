@@ -2538,17 +2538,51 @@ export async function executeCustomButton(
       throw new Error(`Custom button "${buttonName}" not found for agent "${name}"`);
     }
 
-    const templateVars = {
+    const templateVars: TemplateVars = {
       AGENT_NAME: name,
       AGENT_CWD: agent.cwd,
       SESSION_ID: agent.currentSessionId ?? undefined,
       capturedVars: agent.capturedVars ?? undefined,
+      ...await launchTemplateVarsFor(ctx, proxyId, agent, steps),
     };
     const result = routeCustomButtonSteps(resolveHook('exit', steps as PipelineStep[], agent, { templateVars }), agent);
     await dispatchHookResult(ctx, proxyId, sessionName(agent), result, { agentName: name });
 
     ctx.db.logEvent(name, 'custom_button', undefined, { button: buttonName });
   });
+}
+
+/**
+ * A custom button that relaunches the engine (a persona's `reload` button)
+ * needs the same launch variables a spawn or resume gets, or the shell
+ * expands them to nothing and the engine refuses to start. Each one is only
+ * computed when the button's steps mention it, so an ordinary button does not
+ * write a prompt file or call the proxy.
+ */
+async function launchTemplateVarsFor(
+  ctx: LifecycleContext,
+  proxyId: string,
+  agent: AgentRecord,
+  steps: unknown,
+): Promise<Partial<TemplateVars>> {
+  const text = JSON.stringify(steps);
+  const vars: Partial<TemplateVars> = {};
+  if (text.includes('PERSONA_PROMPT')) {
+    const systemPrompt = buildSystemPrompt(ctx, agent.name, computePeers(ctx, agent.name), agent.persona);
+    vars.PERSONA_PROMPT = systemPrompt;
+    vars.PERSONA_PROMPT_FILEPATH = writeComposedPromptFile(agent.name, systemPrompt);
+  }
+  if (text.includes('ADD_DIR_FLAGS')) {
+    vars.ADD_DIR_FLAGS = claudeAddDirFlags();
+  }
+  if (text.includes('MCP_CONFIG_FLAGS')) {
+    const mcpAllowlist = resolveMcpAllowlist(agent.name, agent.persona);
+    const mcpConfigPath = mcpAllowlist !== undefined
+      ? await materialiseMcpConfigForAgent(ctx, proxyId, agent.name, agent.cwd, mcpAllowlist)
+      : undefined;
+    vars.MCP_CONFIG_FLAGS = mcpConfigFlagsFor(mcpConfigPath);
+  }
+  return vars;
 }
 
 /**
