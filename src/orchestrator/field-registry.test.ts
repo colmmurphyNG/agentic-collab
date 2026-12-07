@@ -17,9 +17,9 @@ import {
 
 describe('field-registry', () => {
   describe('CONFIG_FIELDS', () => {
-    it('has 21 entries covering all config fields', () => {
+    it('has 22 entries covering all config fields', () => {
       // 20 since item O (PR #5) added hookReload as a first-class registry field.
-      assert.equal(CONFIG_FIELDS.length, 21);
+      assert.equal(CONFIG_FIELDS.length, 22);
     });
 
     it('has unique field names', () => {
@@ -215,7 +215,7 @@ describe('field-registry', () => {
       };
 
       const params = serializeConfigParams(opts);
-      assert.equal(params.length, 21); // 21 config fields
+      assert.equal(params.length, 22); // 22 config fields
       assert.equal(params[0], 'claude'); // engine
       assert.equal(params[1], null);    // model
       assert.equal(params[2], null);    // thinking
@@ -315,7 +315,7 @@ describe('field-registry', () => {
       };
 
       const params = serializeUpsertParams(opts);
-      assert.equal(params.length, 20); // 21 (CONFIG_FIELDS) - 1 (proxyId, createOnly)
+      assert.equal(params.length, 21); // 22 (CONFIG_FIELDS) - 1 (proxyId, createOnly)
       // proxyId value 'p1' should NOT appear
       assert.ok(!params.includes('p1'));
     });

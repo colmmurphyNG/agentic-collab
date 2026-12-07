@@ -67,6 +67,9 @@ export function buildActionsHtml(agent) {
     html += ROUTE_BUTTONS.filter(r => r.route !== current).map(r =>
       `<button class="secondary" data-action="route/${r.route}" title="${r.title} The conversation is kept.">${r.label}</button>`
     ).join('');
+    if (current !== 'seat') {
+      html += `<button class="secondary" data-action="route-model" title="Pick the model this agent uses on ${esc(current)} from its next restart.">Model</button>`;
+    }
   }
   if (activeIdle) {
     // Merge custom buttons from agent record + engine config (agent takes priority)
@@ -113,7 +116,7 @@ function buildMetaHtml(agent, proxies) {
   const modelStr = [agent.engine, agent.model, agent.thinking].filter(Boolean).join(' ');
   const accountSpan = agent.account ? `<span title="account: ${esc(agent.account)}">acct: ${esc(agent.account)}</span>` : '';
   const routeBadge = ROUTE_BUTTONS.find(r => r.route === agent.route && r.route !== 'seat');
-  const routeSpan = routeBadge ? `<span title="Runs through ${routeBadge.name}, not the seat (from its next restart)">via ${agent.route}</span>` : '';
+  const routeSpan = routeBadge ? `<span title="Runs through ${routeBadge.name}, not the seat (from its next restart)">via ${esc(agent.route)}${agent.routeModel ? ` · ${esc(agent.routeModel)}` : ''}</span>` : '';
   return `<span>${esc(modelStr)}</span>${accountSpan}${routeSpan}${agent.proxyId ? `<span title="proxy: ${esc(agent.proxyId)}">${esc(agent.proxyId)}${proxyWarning(agent.proxyId, proxies)}</span>` : ''}`;
 }
 
