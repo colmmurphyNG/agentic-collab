@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UsageAggregator, renderUsageMarkdown, MODEL_PRICING, computeStreaks, windowCutoffMs } from './usage-aggregator.ts';
@@ -132,6 +132,34 @@ describe('UsageAggregator', () => {
     const stale = await agg.aggregate({ force: true });
     assert.equal(stale.stale, true, 'second refresh after dir vanished should return stale flag');
     assert.equal(stale.totals.inputTokens, 100, 'stale data should match prior cache');
+  });
+
+  it('skips a transcript last modified before the window without reading it', async () => {
+    const slugDir = join(tmpDir, '-Users-mtime');
+    mkdirSync(slugDir);
+    const event = { type: 'assistant', timestamp: nowIso(0), message: { model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 50 } } };
+    writeFileSync(join(slugDir, 'fresh.jsonl'), makeFixtureJsonl([event]));
+    const oldPath = join(slugDir, 'old.jsonl');
+    writeFileSync(oldPath, makeFixtureJsonl([{ ...event, message: { ...event.message, usage: { input_tokens: 9999, output_tokens: 0 } } }]));
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    utimesSync(oldPath, thirtyDaysAgo, thirtyDaysAgo);
+
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    assert.equal(agg.totals.inputTokens, 100, 'the old file is not read, even though its contents claim an in-window event');
+  });
+
+  it('lets other work run while the walk is in progress', async () => {
+    const slugDir = join(tmpDir, '-Users-yield');
+    mkdirSync(slugDir);
+    writeFileSync(join(slugDir, 'a.jsonl'), makeFixtureJsonl([
+      { type: 'assistant', timestamp: nowIso(0), message: { model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 50 } } },
+    ]));
+
+    let resolved = false;
+    let ranWhilePending = false;
+    setImmediate(() => { ranWhilePending = !resolved; });
+    await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate().then(() => { resolved = true; });
+    assert.ok(ranWhilePending, 'a queued callback must run before the walk finishes');
   });
 
   it('should count a response written across several transcript lines once', async () => {
