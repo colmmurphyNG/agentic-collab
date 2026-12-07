@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRecycleTask, pasteTaskIfHookDroppedIt } from './lifecycle.ts';
+import { buildRecycleTask, pasteTaskIfHookDroppedIt, inputBoxText, taskStillTyped, submitTaskIfStillTyped } from './lifecycle.ts';
 import type { LifecycleContext } from './lifecycle.ts';
 import { startHookCarriesTask } from './hook-resolver.ts';
 import type { ProxyCommand, ProxyResponse } from '../shared/types.ts';
@@ -70,7 +70,8 @@ describe('pasteTaskIfHookDroppedIt', () => {
   it('types the task in when a custom start hook launched without it', async () => {
     const { ctx, calls } = fakeCtx();
     await pasteTaskIfHookDroppedIt(ctx, 'p1', 'agent-ben', pipelineJson, 'Your previous instance was recycled');
-    assert.deepEqual(calls, [{ action: 'paste', sessionName: 'agent-ben', text: 'Your previous instance was recycled', pressEnter: true }]);
+    assert.deepEqual(calls[0], { action: 'paste', sessionName: 'agent-ben', text: 'Your previous instance was recycled', pressEnter: true });
+    assert.equal(calls.filter(c => c.action === 'send_keys').length, 0);
   });
 
   it('does nothing when the preset already put the task on the launch line, or there is no task', async () => {
@@ -78,5 +79,87 @@ describe('pasteTaskIfHookDroppedIt', () => {
     await pasteTaskIfHookDroppedIt(ctx, 'p1', 'agent-x', null, 'task');
     await pasteTaskIfHookDroppedIt(ctx, 'p1', 'agent-x', pipelineJson, undefined);
     assert.equal(calls.length, 0);
+  });
+});
+
+const TASK = 'Your previous instance was recycled to reset context. Reconstruct from durable state:';
+const RULE = '─'.repeat(40);
+const paneWithBox = (box: string, above = '⏺ Ready.') => [above, '', RULE, `❯ ${box}`, RULE, '  ~/dev/x  Opus 5.5  ctx: 20% used'].join('\n');
+
+describe('inputBoxText', () => {
+  it('reads the last prompt line, not an earlier submitted message', () => {
+    assert.equal(inputBoxText(paneWithBox('', `❯ ${TASK}`)), '');
+  });
+
+  it('returns null when the pane has no prompt line', () => {
+    assert.equal(inputBoxText('loading...\n'), null);
+  });
+});
+
+describe('taskStillTyped', () => {
+  it('is true when the task text is still in the input box', () => {
+    assert.equal(taskStillTyped(paneWithBox(TASK.slice(0, 60)), TASK), true);
+  });
+
+  it('is true for the collapsed paste placeholder', () => {
+    assert.equal(taskStillTyped(paneWithBox('[Pasted text #1 +9 lines]'), TASK), true);
+  });
+
+  it('is false once the task is submitted and the box is empty', () => {
+    assert.equal(taskStillTyped(paneWithBox('', `❯ ${TASK}`), TASK), false);
+  });
+
+  it('is false when something else is in the box, such as a half-sent /rename', () => {
+    assert.equal(taskStillTyped(paneWithBox(`/rename super-qa${TASK}`), TASK), false);
+  });
+
+  it('is false for a selection menu line', () => {
+    assert.equal(taskStillTyped(paneWithBox('1. Yes'), TASK), false);
+  });
+});
+
+describe('submitTaskIfStillTyped', () => {
+  function captureCtx(panes: string[]) {
+    const calls: ProxyCommand[] = [];
+    const ctx = {
+      proxyDispatch: async (_id: string, cmd: ProxyCommand) => {
+        calls.push(cmd);
+        if (cmd.action === 'capture') return { ok: true, data: panes.shift() ?? paneWithBox('') } as ProxyResponse;
+        return { ok: true } as ProxyResponse;
+      },
+    };
+    return { ctx: ctx as unknown as LifecycleContext, calls };
+  }
+  const enters = (calls: ProxyCommand[]) => calls.filter(c => c.action === 'send_keys' && c.keys === 'Enter').length;
+
+  it('presses Enter when the task is still typed, then stops once it is sent', async () => {
+    const { ctx, calls } = captureCtx([paneWithBox(TASK), paneWithBox('', `❯ ${TASK}`)]);
+    await submitTaskIfStillTyped(ctx, 'p1', 'agent-qa', TASK, 2, 0);
+    assert.equal(enters(calls), 1);
+  });
+
+  it('presses nothing when the task was already submitted', async () => {
+    const { ctx, calls } = captureCtx([paneWithBox('', `❯ ${TASK}`)]);
+    await submitTaskIfStillTyped(ctx, 'p1', 'agent-qa', TASK, 2, 0);
+    assert.equal(enters(calls), 0);
+  });
+
+  it('never submits other text left in the box', async () => {
+    const { ctx, calls } = captureCtx([paneWithBox(`/rename qa${TASK}`)]);
+    await submitTaskIfStillTyped(ctx, 'p1', 'agent-qa', TASK, 2, 0);
+    assert.equal(enters(calls), 0);
+  });
+
+  it('gives up after the retry limit', async () => {
+    const { ctx, calls } = captureCtx([paneWithBox(TASK), paneWithBox(TASK), paneWithBox(TASK)]);
+    await submitTaskIfStillTyped(ctx, 'p1', 'agent-qa', TASK, 2, 0);
+    assert.equal(enters(calls), 2);
+  });
+
+  it('does nothing when the capture fails', async () => {
+    const calls: ProxyCommand[] = [];
+    const ctx = { proxyDispatch: async (_id: string, cmd: ProxyCommand) => { calls.push(cmd); return { ok: false } as ProxyResponse; } };
+    await submitTaskIfStillTyped(ctx as unknown as LifecycleContext, 'p1', 'agent-qa', TASK, 2, 0);
+    assert.equal(enters(calls), 0);
   });
 });
