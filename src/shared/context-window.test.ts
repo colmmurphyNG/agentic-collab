@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseContextWindow } from './context-window.ts';
+import { parseContextTokens, parseContextWindow } from './context-window.ts';
 
 describe('parseContextWindow', () => {
   test('should read a 1M window from the Claude Code status banner', () => {
@@ -67,5 +67,33 @@ describe('parseContextWindow — model-name source', () => {
     // Haiku's window has not been measured here. Unmonitored is the correct
     // outcome for an unmeasured model; mis-monitored is not.
     assert.equal(parseContextWindow('  ~/dev  Haiku  ctx: 73% used'), null);
+  });
+});
+
+describe('parseContextTokens', () => {
+  test('should read the k-suffixed count from the status line', () => {
+    assert.equal(parseContextTokens('  ~/dev  Opus 5.5  ctx: 34% used · 137k in context\n  bypass permissions on'), 137_000);
+  });
+
+  test('should read an M-suffixed fractional count', () => {
+    assert.equal(parseContextTokens('Opus 5.5  ctx: 90% used · 1.2M in context'), 1_200_000);
+  });
+
+  test('should return null when the status line prints only a percentage', () => {
+    assert.equal(parseContextTokens('Opus 5  ctx: 81% used'), null);
+  });
+
+  test('should return null when the count is cut off at the pane edge', () => {
+    assert.equal(parseContextTokens('~/a/very/long/path  Opus 5.5  ctx: 34% u'), null);
+  });
+
+  test('should ignore the phrase in conversation text that is not the status line', () => {
+    const pane = 'the agent was at 158k in context before\n\nOpus 5  ctx: 40% used\n> ';
+    assert.equal(parseContextTokens(pane), null);
+  });
+
+  test('should prefer the bottom-most status line', () => {
+    const pane = 'ctx: 10% used · 40k in context\n...\nctx: 20% used · 80k in context';
+    assert.equal(parseContextTokens(pane), 80_000);
   });
 });

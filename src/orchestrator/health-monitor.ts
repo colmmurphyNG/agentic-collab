@@ -24,7 +24,7 @@ import { reloadAgent, recoverAgent, recycleAgent, suspendAgent, type LifecycleCo
 import { personaAllowsAutoSuspend, personaRecycleLead } from './persona.ts';
 import { resolveEffectiveConfig } from './engine-config-resolver.ts';
 import { cliFailurePatterns, shellPromptPatterns } from './cli-failure-patterns.ts';
-import { parseContextWindow } from '../shared/context-window.ts';
+import { parseContextTokens, parseContextWindow } from '../shared/context-window.ts';
 import { findSessionTranscript } from './session-transcript.ts';
 
 type CompiledDetection = {
@@ -718,14 +718,14 @@ export class HealthMonitor {
     // Re-read the agent to avoid stale version conflicts from the poll snapshot
     const latest = this.db.getAgent(agent.name);
     if (!latest || (latest.state !== 'active' && latest.state !== 'idle')) return;
-    const windowTokens = parseContextWindow(paneOutput);
+    const tokens = contextTokens(paneOutput, contextPct);
     // The first non-zero reading of a session is its starting size. It is
     // stored on the row, never held in memory, so a restart mid-session keeps
     // it instead of re-capturing a larger one.
     let baselineTokens = latest.baselineTokens;
     let capturedBaseline: number | undefined;
-    if (baselineTokens === null && windowTokens !== null && contextPct > 0) {
-      capturedBaseline = Math.round((contextPct / 100) * windowTokens);
+    if (baselineTokens === null && tokens !== null && tokens > 0) {
+      capturedBaseline = tokens;
       baselineTokens = capturedBaseline;
     }
     try {
@@ -746,24 +746,22 @@ export class HealthMonitor {
     // Fires async (no await) so the poll loop doesn't block. The lifecycle
     // already has its own three-phase locking — concurrent invocations are
     // safe (subsequent calls just see state ≠ idle and skip).
-    this.maybeTriggerAutoRecycle({ ...latest, baselineTokens }, contextPct, windowTokens);
-    this.maybeTriggerIdleReset(latest, contextPct, windowTokens);
+    this.maybeTriggerAutoRecycle({ ...latest, baselineTokens }, contextPct, tokens);
+    this.maybeTriggerIdleReset(latest, contextPct, tokens);
   }
 
   /**
    * Recycle an agent that has been idle for IDLE_RESET_AFTER_MS with at least
-   * IDLE_RESET_MIN_TOKENS of conversation. An unknown window does nothing: a
-   * guess could recycle a healthy agent. After a reset it stays disarmed until
+   * IDLE_RESET_MIN_TOKENS of conversation. An unknown token count does nothing:
+   * a guess could recycle a healthy agent. After a reset it stays disarmed until
    * the agent does real work, so a quiet agent is reset once, not every hour.
    */
-  maybeTriggerIdleReset(agent: AgentRecord, contextPct: number, windowTokens: number | null, now: number = Date.now()): void {
+  maybeTriggerIdleReset(agent: AgentRecord, contextPct: number, tokens: number | null, now: number = Date.now()): void {
     if (HealthMonitor.IDLE_RESET_AFTER_MS <= 0) return;
     if (agent.state !== 'idle') return;
     if (!this.idleSince.has(agent.name)) this.idleSince.set(agent.name, now);
     if (this.idleResetAt.has(agent.name)) return;
-    if (windowTokens === null) return;
-    const tokens = (contextPct / 100) * windowTokens;
-    if (tokens < HealthMonitor.IDLE_RESET_MIN_TOKENS) return;
+    if (tokens === null || tokens < HealthMonitor.IDLE_RESET_MIN_TOKENS) return;
     const idleMs = now - this.idleSince.get(agent.name)!;
     if (idleMs < HealthMonitor.IDLE_RESET_AFTER_MS) return;
     if (now - (this.lastAutoRecycleAt.get(agent.name) ?? 0) < HealthMonitor.AUTO_RECYCLE_COOLDOWN_MS) return;
@@ -810,17 +808,17 @@ export class HealthMonitor {
     return `auto-suspend after ${Math.round(this.autoSuspendIdleMs / 60_000)}min idle, cooldown ${Math.round(this.autoSuspendCooldownMs / 60_000)}min`;
   }
 
-  maybeTriggerAutoRecycle(agent: AgentRecord, contextPct: number, windowTokens: number | null = null): void {
+  maybeTriggerAutoRecycle(agent: AgentRecord, contextPct: number, tokens: number | null = null): void {
     // Token rule: needs the budget on, no per-agent override, a stored
-    // baseline and a known window. Anything missing falls back to percent.
-    const tokenLimit = this.tokenRecycleLimit(agent, windowTokens);
+    // baseline and a token reading. Anything missing falls back to percent.
+    const tokenLimit = this.tokenRecycleLimit(agent);
     let threshold = this.recycleThresholdOverrides.get(agent.name) ?? HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT;
     let reached = contextPct >= threshold;
     let thresholdLabel = `${threshold}%`;
-    if (tokenLimit !== null && windowTokens !== null) {
-      const tokens = (contextPct / 100) * windowTokens;
+    if (tokenLimit !== null && tokens !== null && tokens > 0) {
       reached = tokens >= tokenLimit;
-      threshold = Math.round((tokenLimit / windowTokens) * 100);
+      // The same limit on the pane's own percent scale, for the wrap-up nudge.
+      threshold = Math.round((tokenLimit / tokens) * contextPct);
       thresholdLabel = `${formatTokensK(tokenLimit)} tokens`;
     }
     if (!reached) {
@@ -868,10 +866,10 @@ export class HealthMonitor {
   }
 
   /** Token count at which the token rule fires, or null when that rule does not apply to this agent. */
-  private tokenRecycleLimit(agent: AgentRecord, windowTokens: number | null): number | null {
+  private tokenRecycleLimit(agent: AgentRecord): number | null {
     if (this.recycleBudgetTokens <= 0) return null;
     if (this.recycleThresholdOverrides.has(agent.name)) return null;
-    if (agent.baselineTokens === null || windowTokens === null) return null;
+    if (agent.baselineTokens === null) return null;
     const target = agent.baselineTokens + this.recycleBudgetTokens;
     return this.recycleCeilingTokens > 0 ? Math.min(target, this.recycleCeilingTokens) : target;
   }
@@ -1584,4 +1582,17 @@ export function parseRecycleThresholdOverrides(raw: string | undefined): Map<str
     overrides.set(match[1]!, pct);
   }
   return overrides;
+}
+
+/**
+ * Tokens in context: the count the status line prints when it has one,
+ * otherwise percent x model window. The printed percent is of the auto-compact
+ * window, not the model window, so the fallback overstates usage on panes that
+ * print no count; it is kept so older status lines still get a reading.
+ */
+export function contextTokens(paneOutput: string, contextPct: number): number | null {
+  const printed = parseContextTokens(paneOutput);
+  if (printed !== null) return printed;
+  const windowTokens = parseContextWindow(paneOutput);
+  return windowTokens === null ? null : Math.round((contextPct / 100) * windowTokens);
 }
