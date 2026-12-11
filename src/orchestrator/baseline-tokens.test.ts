@@ -1,3 +1,4 @@
+import './fast-lifecycle-delays.test-setup.ts';
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';

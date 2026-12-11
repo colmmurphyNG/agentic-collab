@@ -60,6 +60,12 @@ const POST_RENAME_TASK_DELAY_MS = parseInt(process.env['POST_RENAME_TASK_DELAY_M
 const TASK_SUBMIT_CHECK_DELAY_MS = parseInt(process.env['TASK_SUBMIT_CHECK_DELAY_MS'] ?? '2000', 10);
 const TASK_SUBMIT_RETRIES = 2;
 const INTERRUPT_KEY_DELAY_MS = parseInt(process.env['INTERRUPT_KEY_DELAY_MS'] ?? '300', 10);
+const PASTE_INGEST_DELAY_MAX_MS = parseInt(process.env['PASTE_INGEST_DELAY_MAX_MS'] ?? '12000', 10);
+
+/** Wait between a paste and its Enter: ~1 ms per character, at least 100 ms, at most the cap. */
+export function pasteIngestDelayMs(textLength: number, maxMs: number = PASTE_INGEST_DELAY_MAX_MS): number {
+  return Math.min(Math.max(100, textLength), maxMs);
+}
 
 function prependExports(cmd: string, entries: Array<[string, string]>): string {
   const assignments = entries.map(([key, value]) => `${key}=${shellQuote(value)}`).join(' ');
@@ -355,7 +361,7 @@ async function dispatchHookResult(
           pressEnter: false,
         });
         if (shouldEnter) {
-          const delay = Math.min(Math.max(100, step.command.length), 12000);
+          const delay = pasteIngestDelayMs(step.command.length);
           await sleep(delay);
           await ctx.proxyDispatch(proxyId, {
             action: 'send_keys',
@@ -458,7 +464,7 @@ async function dispatchHookResult(
   if (shouldEnter) {
     // Short texts (messages) need minimal delay; large texts (personas/prompts)
     // need proportional delay for terminal ingestion.
-    const delay = Math.min(Math.max(100, result.text.length), 12000);
+    const delay = pasteIngestDelayMs(result.text.length);
     await sleep(delay);
     await ctx.proxyDispatch(proxyId, {
       action: 'send_keys',
