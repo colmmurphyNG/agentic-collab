@@ -3,6 +3,7 @@
  * Tests the complete lifecycle flow through the API layer.
  */
 
+import './fast-lifecycle-delays.test-setup.ts';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
