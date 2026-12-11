@@ -11,7 +11,7 @@ import {
   spawnAgent, resumeAgent, suspendAgent, destroyAgent,
   reloadAgent, deliverToAgent, interruptAgent, compactAgent, killAgent, startWatchdog,
   executeCustomButton, executeIndicatorAction, normalizePipelineSteps,
-  claudeAddDirFlags, withLaunchEnv, composeHandoffBody, routeCustomButtonSteps,
+  claudeAddDirFlags, withLaunchEnv, composeHandoffBody, HANDOFF_MESSAGE_MAX_CHARS, routeCustomButtonSteps,
   _resetLitellmKeysCacheForTesting,
   type LifecycleContext,
 } from './lifecycle.ts';
@@ -3160,5 +3160,31 @@ describe('route launch env and custom button routing', () => {
     assert.ok(out.text.includes(join(tmpConfigDir, 'openrouter-settings', 'or-agent.json')), out.text);
     assert.match(out.text, new RegExp(`export ${WINDOW_KEY}=`));
     assert.deepEqual(routeCustomButtonSteps({ mode: 'paste', text: 'hello there' }, agent()), { mode: 'paste', text: 'hello there' });
+  });
+});
+
+describe('composeHandoffBody — message length', () => {
+  const agent = { name: 'pwa', state: 'idle', engine: 'claude', cwd: null, currentSessionId: null } as unknown as Parameters<typeof composeHandoffBody>[0];
+  const msg = (message: string, queueId: number | null) => ({
+    id: 1, agent: 'pwa', direction: 'to_agent', sourceAgent: 'tl', targetAgent: 'pwa', topic: 't',
+    message, queueId, deliveryStatus: 'delivered', withdrawn: false, createdAt: '2026-12-11T10:00:00Z', fileIds: null,
+  }) as unknown as Parameters<typeof composeHandoffBody>[3][number];
+
+  it('quotes a short message in full', () => {
+    const body = composeHandoffBody(agent, 'pwa', '', [msg('short note', 5)], new Date());
+    assert.match(body, /> short note$/m);
+    assert.doesNotMatch(body, /cut at/);
+  });
+
+  it('cuts a long message and says where the full text is', () => {
+    const long = 'x'.repeat(HANDOFF_MESSAGE_MAX_CHARS + 500);
+    const body = composeHandoffBody(agent, 'pwa', '', [msg(long, 72830)], new Date());
+    assert.ok(!body.includes(long), 'the full body must not be quoted');
+    assert.match(body, new RegExp(`cut at ${HANDOFF_MESSAGE_MAX_CHARS} of ${HANDOFF_MESSAGE_MAX_CHARS + 500} chars; full text: \`collab queue --id 72830\``));
+  });
+
+  it('points at the dashboard when the message has no queue id', () => {
+    const body = composeHandoffBody(agent, 'pwa', '', [msg('y'.repeat(HANDOFF_MESSAGE_MAX_CHARS + 1), null)], new Date());
+    assert.match(body, /full text: the dashboard\]/);
   });
 });
