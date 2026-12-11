@@ -1,4 +1,8 @@
 import { describe, it } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { buildRecycleTask, pasteTaskIfHookDroppedIt, inputBoxText, taskStillTyped, submitTaskIfStillTyped, injectRename } from './lifecycle.ts';
 import type { LifecycleContext } from './lifecycle.ts';
@@ -29,6 +33,36 @@ describe('buildRecycleTask', () => {
     assert.match(task, /## Owed/);
     assert.match(task, /names you \(sfcc\)/);
     assert.match(task, /FIRST, before going idle/);
+  });
+
+  it('lists owed lines with one command instead of a sweep of every ticket file', () => {
+    const task = buildRecycleTask('sfcc', '/Users/x/dev/SFCC-commerce');
+    assert.match(task, /do not read or grep every ticket file/);
+    assert.match(task, /awk -v n='sfcc'/);
+  });
+
+  it('the owed command prints only Owed lines the agent owns', () => {
+    const task = buildRecycleTask('tl', '/Users/x/dev');
+    const program = task.match(/awk -v n='tl' '(.*)' ~\/dev/)![1]!;
+    const dir = mkdtempSync(join(tmpdir(), 'owed-'));
+    const file = join(dir, 'phx-1.md');
+    writeFileSync(file, [
+      '## Now', 'Owner tl. waiting on Colm.', '',
+      '## Owed',
+      '- Propose the fix to Colm. Who: tl.',
+      '- Re-run the scan on 12-18. tl.',
+      '- tl-ent re-measures its sweep. tl-ent.',
+      '- qa writes the spec once tl briefs it. qa.',
+      '- Owner: tl (after merge) relay the result',
+      '',
+      '## Log', '2026-12-11 tl: opened. tl.',
+    ].join('\n'));
+    const out = execFileSync('awk', ['-v', 'n=tl', program, file], { encoding: 'utf-8' });
+    assert.deepEqual(out.trim().split('\n'), [
+      'phx-1.md: - Propose the fix to Colm. Who: tl.',
+      'phx-1.md: - Re-run the scan on 12-18. tl.',
+      'phx-1.md: - Owner: tl (after merge) relay the result',
+    ]);
   });
 
   it('falls back to a generic folder when cwd is not absolute', () => {
