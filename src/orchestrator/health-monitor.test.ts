@@ -258,6 +258,7 @@ describe('HealthMonitor', () => {
       recordContextPercent(agent: unknown, pane: string): void;
     };
     const WINDOW = 1_000_000;
+    const tok = (pct: number): number => (pct / 100) * WINDOW;
 
     function agentWithBaseline(name: string, baseline: number | null, state: 'active' | 'idle' = 'idle') {
       db.createAgent({ name, engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
@@ -279,27 +280,27 @@ describe('HealthMonitor', () => {
     it('budget off: behaves exactly as the percent rule, ceiling ignored', () => {
       const a = agentWithBaseline('tok-off', 50_000);
       const { monitor, recycled } = setup(0, 120_000);
-      monitor.maybeTriggerAutoRecycle(a, 12, WINDOW);  // 120k tokens: would trip the ceiling if it applied
+      monitor.maybeTriggerAutoRecycle(a, 12, tok(12));  // 120k tokens: would trip the ceiling if it applied
       assert.deepEqual(recycled, [], 'the ceiling must not apply without a budget');
-      monitor.maybeTriggerAutoRecycle(a, HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT, WINDOW);
+      monitor.maybeTriggerAutoRecycle(a, HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT, tok(HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT));
       assert.deepEqual(recycled, ['tok-off']);
     });
 
     it('fires at baseline + budget and not below it', () => {
       const a = agentWithBaseline('tok-fire', 60_000);
       const { monitor, recycled } = setup(110_000);
-      monitor.maybeTriggerAutoRecycle(a, 16, WINDOW);  // 160k < 170k
+      monitor.maybeTriggerAutoRecycle(a, 16, tok(16));  // 160k < 170k
       assert.deepEqual(recycled, [], 'below baseline + budget');
-      monitor.maybeTriggerAutoRecycle(a, 17, WINDOW);  // 170k
+      monitor.maybeTriggerAutoRecycle(a, 17, tok(17));  // 170k
       assert.deepEqual(recycled, ['tok-fire']);
     });
 
     it('does not fire when active, and nudges against the same effective threshold', () => {
       const a = agentWithBaseline('tok-nudge', 60_000, 'active');
       const { monitor, recycled } = setup(110_000);
-      monitor.maybeTriggerAutoRecycle(a, 16, WINDOW);
+      monitor.maybeTriggerAutoRecycle(a, 16, tok(16));
       assert.equal(db.getDeliverableMessages('tok-nudge').filter((m) => m.envelope.includes('recycle point')).length, 0);
-      monitor.maybeTriggerAutoRecycle(a, 17, WINDOW);
+      monitor.maybeTriggerAutoRecycle(a, 17, tok(17));
       const nudges = db.getDeliverableMessages('tok-nudge').filter((m) => m.envelope.includes('recycle point'));
       assert.equal(nudges.length, 1);
       assert.match(nudges[0]!.envelope, /past the 17% recycle point/);
@@ -309,18 +310,18 @@ describe('HealthMonitor', () => {
     it('the ceiling caps a large baseline', () => {
       const a = agentWithBaseline('tok-cap', 200_000);
       const { monitor, recycled } = setup(110_000, 250_000);
-      monitor.maybeTriggerAutoRecycle(a, 24, WINDOW);  // 240k < cap 250k
+      monitor.maybeTriggerAutoRecycle(a, 24, tok(24));  // 240k < cap 250k
       assert.deepEqual(recycled, []);
-      monitor.maybeTriggerAutoRecycle(a, 25, WINDOW);  // 250k = cap, well under 200k+110k
+      monitor.maybeTriggerAutoRecycle(a, 25, tok(25));  // 250k = cap, well under 200k+110k
       assert.deepEqual(recycled, ['tok-cap']);
     });
 
     it('a null baseline falls back to the percent rule', () => {
       const a = agentWithBaseline('tok-null', null);
       const { monitor, recycled } = setup(110_000, 250_000);
-      monitor.maybeTriggerAutoRecycle(a, 30, WINDOW);  // 300k is over the cap, but there is no baseline
+      monitor.maybeTriggerAutoRecycle(a, 30, tok(30));  // 300k is over the cap, but there is no baseline
       assert.deepEqual(recycled, []);
-      monitor.maybeTriggerAutoRecycle(a, HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT, WINDOW);
+      monitor.maybeTriggerAutoRecycle(a, HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT, tok(HealthMonitor.AUTO_RECYCLE_THRESHOLD_PCT));
       assert.deepEqual(recycled, ['tok-null']);
     });
 
@@ -335,9 +336,9 @@ describe('HealthMonitor', () => {
       const a = agentWithBaseline('tok-override', 60_000);
       const { monitor, internals, recycled } = setup(110_000);
       internals.recycleThresholdOverrides = new Map([['tok-override', 25]]);
-      monitor.maybeTriggerAutoRecycle(a, 17, WINDOW);  // token rule would fire at 17%
+      monitor.maybeTriggerAutoRecycle(a, 17, tok(17));  // token rule would fire at 17%
       assert.deepEqual(recycled, [], 'override percent rule is in charge');
-      monitor.maybeTriggerAutoRecycle(a, 25, WINDOW);
+      monitor.maybeTriggerAutoRecycle(a, 25, tok(25));
       assert.deepEqual(recycled, ['tok-override']);
     });
 
@@ -383,6 +384,26 @@ describe('HealthMonitor', () => {
         db.updateAgentState('cap-restart', 'idle', idle.version, {});
         second.internals.recordContextPercent(db.getAgent('cap-restart')!, pane(17));
         assert.deepEqual(second.recycled, ['cap-restart']);
+      });
+
+      it('takes the baseline from the printed token count, not percent x model window', () => {
+        const a = active('cap-printed');
+        const { internals } = setup(110_000);
+        // Real Opus 5.5 status line: 25% of the 400k auto-compact window.
+        internals.recordContextPercent(a, 'Opus 5.5  ctx: 25% used · 102k in context\n> ');
+        assert.equal(db.getAgent('cap-printed')!.baselineTokens, 102_000, 'percent x 1M would give 250k');
+      });
+
+      it('recycles on printed tokens: start + budget, regardless of the percent scale', () => {
+        const a = active('cap-printed-fire');
+        const { internals, recycled } = setup(110_000);
+        internals.recordContextPercent(a, 'Opus 5.5  ctx: 25% used · 100k in context\n> ');
+        const idle = db.getAgent('cap-printed-fire')!;
+        db.updateAgentState('cap-printed-fire', 'idle', idle.version, {});
+        internals.recordContextPercent(db.getAgent('cap-printed-fire')!, 'Opus 5.5  ctx: 52% used · 209k in context\n> ');
+        assert.deepEqual(recycled, [], '209k is under 100k + 110k; percent x 1M (520k) would have fired');
+        internals.recordContextPercent(db.getAgent('cap-printed-fire')!, 'Opus 5.5  ctx: 53% used · 211k in context\n> ');
+        assert.deepEqual(recycled, ['cap-printed-fire']);
       });
     });
 
@@ -486,6 +507,7 @@ describe('HealthMonitor', () => {
   describe('idle reset', () => {
     const MIN = 60_000;
     const WINDOW = 1_000_000;
+    const tok = (pct: number): number => (pct / 100) * WINDOW;
 
     function idleAgent(name: string) {
       db.createAgent({ name, engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
@@ -504,18 +526,18 @@ describe('HealthMonitor', () => {
     it('should recycle an agent idle for an hour with 150k+ tokens, and not before the hour', () => {
       const a = idleAgent('ir-hour');
       const { monitor, calls } = monitorCountingRecycles();
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 0);
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 59 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 0);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 59 * MIN);
       assert.equal(calls.length, 0, '59 minutes idle is too soon');
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 60 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 60 * MIN);
       assert.deepEqual(calls, ['ir-hour']);
     });
 
     it('should leave a small conversation alone however long it idles', () => {
       const a = idleAgent('ir-small');
       const { monitor, calls } = monitorCountingRecycles();
-      monitor.maybeTriggerIdleReset(a, 14, WINDOW, 0);
-      monitor.maybeTriggerIdleReset(a, 14, WINDOW, 600 * MIN);
+      monitor.maybeTriggerIdleReset(a, 14, tok(14), 0);
+      monitor.maybeTriggerIdleReset(a, 14, tok(14), 600 * MIN);
       assert.equal(calls.length, 0, '140k tokens is under the 150k floor');
     });
 
@@ -530,31 +552,31 @@ describe('HealthMonitor', () => {
     it('should never recycle an active agent, and restart the idle clock after activity', () => {
       const a = idleAgent('ir-active');
       const { monitor, calls } = monitorCountingRecycles();
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 0);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 0);
       monitor.noteActive('ir-active', 50 * MIN);
-      monitor.maybeTriggerIdleReset({ ...a, state: 'active' }, 30, WINDOW, 70 * MIN);
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 80 * MIN);
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 139 * MIN);
+      monitor.maybeTriggerIdleReset({ ...a, state: 'active' }, 30, tok(30), 70 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 80 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 139 * MIN);
       assert.equal(calls.length, 0, 'the idle clock restarted at 80 minutes');
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 140 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 140 * MIN);
       assert.equal(calls.length, 1);
     });
 
     it('should not reset again until the agent has done real work after the last reset', () => {
       const a = idleAgent('ir-loop');
       const { monitor, calls } = monitorCountingRecycles();
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 0);
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 60 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 0);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 60 * MIN);
       assert.equal(calls.length, 1);
       // The fresh session's own start-up turn is not real work.
       monitor.noteActive('ir-loop', 62 * MIN);
-      monitor.maybeTriggerIdleReset(a, 16, WINDOW, 63 * MIN);
-      monitor.maybeTriggerIdleReset(a, 16, WINDOW, 300 * MIN);
+      monitor.maybeTriggerIdleReset(a, 16, tok(16), 63 * MIN);
+      monitor.maybeTriggerIdleReset(a, 16, tok(16), 300 * MIN);
       assert.equal(calls.length, 1, 'start-up alone must not re-arm it');
       // Work that arrives later does re-arm it.
       monitor.noteActive('ir-loop', 400 * MIN);
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 410 * MIN);
-      monitor.maybeTriggerIdleReset(a, 30, WINDOW, 470 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 410 * MIN);
+      monitor.maybeTriggerIdleReset(a, 30, tok(30), 470 * MIN);
       assert.equal(calls.length, 2);
     });
   });

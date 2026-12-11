@@ -78,3 +78,29 @@ function parseModelWindow(paneOutput: string): number | null {
 export function parseContextWindow(paneOutput: string): number | null {
   return parseDeclaredWindow(paneOutput) ?? parseModelWindow(paneOutput);
 }
+
+/**
+ * Reads the token count the Claude Code status line prints next to its
+ * percentage, e.g. `ctx: 25% used · 102k in context`, or **null** when the
+ * line is absent or cut off at the pane edge.
+ *
+ * Prefer this over percent x window. The printed percentage is measured
+ * against the auto-compact window (400k by default on Opus 5.5), not the
+ * model window this module derives, so multiplying the two overstates usage
+ * about 2.5x. The token count needs no window at all.
+ *
+ * Only the status line is read (anchored on `ctx: NN%`), so the same phrase
+ * appearing in conversation text above it is ignored.
+ */
+export function parseContextTokens(paneOutput: string): number | null {
+  const lines = paneOutput.split('\n');
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 20); i--) {
+    const match = lines[i]?.match(/ctx:\s*\d+%[^\n]*?(\d+(?:\.\d+)?)\s*([kKmM]?)\s+in context/);
+    if (!match) continue;
+    const value = parseFloat(match[1]!);
+    if (!Number.isFinite(value)) return null;
+    const unit = match[2]!.toLowerCase();
+    return Math.round(value * (unit === 'm' ? 1_000_000 : unit === 'k' ? 1_000 : 1));
+  }
+  return null;
+}
