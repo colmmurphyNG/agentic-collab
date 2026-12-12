@@ -785,8 +785,8 @@ export class HealthMonitor {
       .filter(t => {
         if (!/\d\s*%/.test(t)) return false;
         if (!/context|ctx|auto-?compact|until|window|remaining|left|used|full/i.test(t)) return false;
-        const starts = /^(?:context\b|ctx\b|\d+\s*%)/i.test(t);
-        const ends = /(?:\d\s*%|\b(?:full|left|remaining|used|compact)\b)$/i.test(t);
+        const starts = /^(?:context\b|ctx\b|\d+\s*%)/i.test(t) || /\bctx:?\s*\d+\s*%/i.test(t); // banner may prefix the model name
+        const ends = /(?:\d\s*%|\b(?:full|left|remaining|used|compact|context)|\d(?:\.\d+)?\s*[kKmM]?)$/i.test(t);
         return starts && ends;
       })
       .slice(0, 6);

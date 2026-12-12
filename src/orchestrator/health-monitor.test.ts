@@ -384,6 +384,23 @@ describe('HealthMonitor', () => {
         assert.equal(missEvents('miss-none').length, 0);
       });
 
+      it('counts our exact current status line as an occupancy candidate', () => {
+        const candidates = (HealthMonitor as unknown as { occupancyCandidateLines(p: string): string[] })
+          .occupancyCandidateLines('Opus 5.5  ctx: 25% used · 102k in context\n> ');
+        assert.deepEqual(candidates, ['Opus 5.5  ctx: 25% used · 102k in context']);
+      });
+
+      it('logs a near-miss of our own format that no parser reads', () => {
+        const a = agentWithBaseline('miss-near', null, 'active');
+        const { internals } = setup(110_000);
+        const line = 'ctx 25% · 102k in context';
+        internals.recordContextPercent(a, `${line}\n> `);
+        assert.equal(db.getAgent('miss-near')!.lastContextPct, null, 'parsers must not read the near-miss');
+        const events = missEvents('miss-near');
+        assert.equal(events.length, 1);
+        assert.deepEqual(events[0]!.candidateLines, [line]);
+      });
+
       it('does not log for prose that embeds a % near occupancy words', () => {
         const a = agentWithBaseline('miss-prose', null, 'active');
         const { internals } = setup(110_000);
