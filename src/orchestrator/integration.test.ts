@@ -210,9 +210,10 @@ describe('Integration: full lifecycle via HTTP', () => {
     assert.equal(resp.status, 401);
   });
 
-  it('auth: allows GET without token', async () => {
+  it('auth: rejects GET without token', async () => {
     const resp = await fetch(`http://localhost:${port}/api/agents`);
-    assert.equal(resp.status, 200);
+    await resp.arrayBuffer();
+    assert.equal(resp.status, 401);
   });
 
   it('orchestrator status reflects agent counts', async () => {

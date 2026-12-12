@@ -9,7 +9,7 @@
  *   initCommandPalette()     — init Cmd+K agent palette with fuzzy search
  */
 
-import { state, getToken } from '/dashboard/assets/state.ts';
+import { state, getToken, authHeaders } from '/dashboard/assets/state.ts';
 import { esc } from '/dashboard/assets/utils.ts';
 import { updateSendability } from '/dashboard/assets/message-io.ts';
 
@@ -56,7 +56,7 @@ export async function initVoice() {
   // Check if voice is enabled on the server
   try {
     const resp = await fetch('/api/voice/status', {
-      headers: { 'Authorization': 'Bearer ' + getToken() },
+      headers: authHeaders(),
     });
     const data = await resp.json();
     if (!data.enabled) {

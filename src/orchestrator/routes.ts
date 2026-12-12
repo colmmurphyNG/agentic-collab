@@ -1631,24 +1631,6 @@ function createScratchIndexerFor(db: Database, opts: ScratchIndexerFactoryOption
 }
 scratchIndexerState.create = createScratchIndexerFor;
 
-/**
- * 401 for a route people reach by clicking a link. A browser gets a page that
- * says how to fix it (the dashboard re-sets the auth cookie when it loads);
- * anything that didn't ask for HTML keeps the JSON error.
- */
-function unauthorizedLink(req: IncomingMessage, res: ServerResponse): void {
-  if (!String(req.headers.accept ?? '').includes('text/html')) {
-    json(res, 401, { error: 'Unauthorized' });
-    return;
-  }
-  res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><meta charset="utf-8"><title>Not signed in</title>'
-    + '<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem">'
-    + '<h1>Not signed in</h1><p>This page signs you in with a cookie that the dashboard sets. '
-    + 'Open or reload the dashboard, then try this link again.</p>'
-    + '<p><a href="/dashboard">Reload the dashboard</a></p></body>');
-}
-
 const SCRATCH_PAGE_MAX = 200;
 const SCRATCH_SEARCH_MAX = 100;
 const SCRATCH_SNIPPET_MAX = 20;
@@ -3723,6 +3705,24 @@ function checkRateLimit(ip: string, limit: number): boolean {
 
 export const SLOW_REQUEST_MS = 1000;
 
+/**
+ * 401 for a route people reach by clicking a link. A browser gets a page that
+ * says how to fix it (the dashboard re-sets the auth cookie when it loads);
+ * anything that didn't ask for HTML keeps the JSON error.
+ */
+function unauthorizedLink(req: IncomingMessage, res: ServerResponse): void {
+  if (!String(req.headers.accept ?? '').includes('text/html')) {
+    json(res, 401, { error: 'Unauthorized' });
+    return;
+  }
+  res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end('<!doctype html><meta charset="utf-8"><title>Not signed in</title>'
+    + '<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem">'
+    + '<h1>Not signed in</h1><p>This page signs you in with a cookie that the dashboard sets. '
+    + 'Open or reload the dashboard, then try this link again.</p>'
+    + '<p><a href="/dashboard">Reload the dashboard</a></p></body>');
+}
+
 export type RouterOptions = {
   slowRequestMs?: number;
   now?: () => number;
@@ -3739,8 +3739,16 @@ export function createRouter(ctx: RouteContext, opts: RouterOptions = {}): (req:
     res.once('close', () => logIfSlow(req.method, req.url, startedAt, now(), slowMs, opts.log));
     const url = new URL(req.url!, `http://${req.headers.host}`);
 
-    // Auth: state-mutating methods require Bearer token (GET and OPTIONS are exempt)
-    if (req.method !== 'GET' && req.method !== 'OPTIONS') {
+    // Reads need the token too, except the few that must answer before the
+    // dashboard has one: the health probe, the dashboard shell and its assets, the docs.
+    if ((req.method === 'GET' || req.method === 'HEAD') && !isPublicRead(url.pathname)
+        && !authorize(ctx.orchestratorSecret, req)) {
+      unauthorizedLink(req, res);
+      return;
+    }
+
+    // Auth: state-mutating methods require Bearer token
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
       if (!authorize(ctx.orchestratorSecret, req)) {
         json(res, 401, { error: 'Unauthorized' });
         return;
@@ -3786,6 +3794,15 @@ export function createRouter(ctx: RouteContext, opts: RouterOptions = {}): (req:
 
     json(res, 404, { error: 'Not found' });
   };
+}
+
+const PUBLIC_READ_PATHS = new Set(['/api/orchestrator/status', '/dashboard', '/dashboard/', '/docs']);
+
+/** Read paths served without the token. Everything else needs Bearer or the dashboard cookie. */
+export function isPublicRead(pathname: string): boolean {
+  return PUBLIC_READ_PATHS.has(pathname)
+    || pathname.startsWith('/dashboard/assets/')
+    || pathname.startsWith('/docs/');
 }
 
 function authorize(secret: string | null, req: IncomingMessage): boolean {
