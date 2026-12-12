@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { UsageAggregator, renderUsageMarkdown, MODEL_PRICING, computeStreaks, windowCutoffMs, calcCost, normalizeModelId, isRoutedModel, readTokenUsage } from './usage-aggregator.ts';
+import { UsageAggregator, renderUsageMarkdown, shownCost, MODEL_PRICING, computeStreaks, windowCutoffMs, calcCost, normalizeModelId, isRoutedModel, readTokenUsage } from './usage-aggregator.ts';
 import type { ModelPrice } from './model-prices.ts';
 
 /** Never fetches, so tests price from the built-in table. */
@@ -13,6 +13,8 @@ const builtInOnly = { get: (): ModelPrice | undefined => undefined, ensureFresh:
 function makeFixtureJsonl(events: object[]): string {
   return events.map(e => JSON.stringify(e)).join('\n') + '\n';
 }
+
+const noSpend = { configured: false, rows: async () => null };
 
 function nowIso(offsetDays = 0): string {
   return new Date(Date.now() + offsetDays * 24 * 60 * 60 * 1000).toISOString();
@@ -258,15 +260,60 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: ts, message: { id: 'm2', model: 'claude-opus-5-5', usage: { input_tokens: 1_000_000, output_tokens: 0 } } },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly, spend: noSpend }).aggregate();
     assert.equal(agg.totals.inputTokens, 2_000_000, 'routed tokens still count as tokens');
     assert.ok(Math.abs(agg.totals.costUsd - 4) < 1e-9, `only the Opus 5.5 input is priced, got ${agg.totals.costUsd}`);
     assert.deepEqual(agg.routedModels, [{ model: 'deepseek/deepseek-v4.1-flash-1017', tokens: 2_000_000 }]);
     assert.match(renderUsageMarkdown(agg), /Routed, not priced here:\*\* deepseek\/deepseek-v4\.1-flash-1017 2M tokens/);
   });
+
+  it('adds what OpenRouter billed to routed sessions, their agent, day and totals', async () => {
+    const slugDir = join(tmpDir, '-Users-test-routed-billed');
+    mkdirSync(slugDir);
+    const yesterday = nowIso(-1);
+    const date = yesterday.slice(0, 10);
+    writeFileSync(join(slugDir, 'session-d.jsonl'), makeFixtureJsonl([
+      { type: 'agent-name', agentName: 'dd' },
+      { type: 'assistant', timestamp: yesterday, message: { id: 'd1', model: 'deepseek/deepseek-v4.1-flash-1017', usage: { input_tokens: 300, output_tokens: 100 } } },
+    ]));
+    writeFileSync(join(slugDir, 'session-q.jsonl'), makeFixtureJsonl([
+      { type: 'agent-name', agentName: 'qa' },
+      { type: 'assistant', timestamp: yesterday, message: { id: 'q1', model: 'deepseek/deepseek-v4.1-flash-1017', usage: { input_tokens: 100, output_tokens: 0 } } },
+    ]));
+    const spend = { configured: true, rows: async () => [{ date, model: 'deepseek/deepseek-v4.1-flash-1017', usd: 2, tokens: 999 }] };
+
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly, spend }).aggregate();
+    const dd = agg.byAgent.find(a => a.agent === 'dd')!;
+    assert.ok(Math.abs(dd.routedCostUsd! - 1.6) < 1e-9, `dd gets 400/500 of $2, got ${dd.routedCostUsd}`);
+    assert.equal(dd.costUsd, 0, 'no Claude list price on a routed session');
+    assert.ok(Math.abs(agg.totals.routedCostUsd! - 2) < 1e-9);
+    assert.ok(Math.abs(agg.byDay.find(d => d.date === date)!.routedCostUsd! - 2) < 1e-9);
+    assert.equal(agg.byAgent[0]!.agent, 'dd', 'agents sort by shown cost, routed share included');
+    assert.deepEqual(agg.routedSpend, { source: 'openrouter', billedUsd: 2, allocatedUsd: 2, estimatedUsd: 0, soFarUsd: 0 });
+
+    const md = renderUsageMarkdown(agg);
+    assert.match(md, /OpenRouter \(billed\):\*\* \*\*\$2\.00\*\*/);
+    assert.match(md, /\| dd \| 1 \|.*\| \$1\.60 \|/);
+  });
+
+  it('says the routed cost is missing when OpenRouter cannot be read', async () => {
+    const slugDir = join(tmpDir, '-Users-test-routed-down');
+    mkdirSync(slugDir);
+    writeFileSync(join(slugDir, 'session-x.jsonl'), makeFixtureJsonl([
+      { type: 'assistant', timestamp: nowIso(0), message: { id: 'x1', model: 'deepseek/deepseek-v4.1-flash-1017', usage: { input_tokens: 10, output_tokens: 0 } } },
+    ]));
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly, spend: { configured: true, rows: async () => null } }).aggregate();
+    assert.equal(agg.routedSpend?.source, 'unavailable');
+    assert.match(renderUsageMarkdown(agg), /OpenRouter could not be reached/);
+  });
 });
 
 describe('model pricing helpers', () => {
+  it('scales list price by the multiplier but never the billed routed share', () => {
+    assert.equal(shownCost({ costUsd: 10, routedCostUsd: 3 }, 0.5), 8);
+    assert.equal(shownCost({ costUsd: 10 }, 1), 10);
+  });
+
   it('normalizes the [1m] suffix, aliases and the OpenRouter anthropic/ form', () => {
     assert.equal(normalizeModelId('claude-opus-5-5[1m]'), 'claude-opus-5-5');
     assert.equal(normalizeModelId('sonnet'), 'claude-sonnet-5-5');

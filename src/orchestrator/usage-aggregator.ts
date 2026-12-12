@@ -19,6 +19,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { livePrices, ratesFor, type LivePrices } from './model-prices.ts';
+import { OpenRouterSpend, allocateRoutedCost, type RoutedDaySpend, type RoutedUse } from './openrouter-spend.ts';
 
 /**
  * Built-in per-million-token list prices in USD (Anthropic public pricing, 2026-11),
@@ -104,6 +105,7 @@ export type DayBucket = {
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;          // input * pricing.input + output * pricing.output + cacheRead * pricing.cacheRead
+  routedCostUsd?: number;   // OpenRouter-billed share; not scaled by COST_MULTIPLIER
   sessions: number;         // distinct sessions contributing on this day
 };
 
@@ -113,11 +115,13 @@ export type AgentBucket = {
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;
+  routedCostUsd?: number;
   sessions: number;
   topSession?: {
     sessionId: string;
     title: string;
     costUsd: number;
+    routedCostUsd?: number;
     inputTokens: number;
     outputTokens: number;
   };
@@ -134,12 +138,13 @@ export type SessionRow = {
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;
+  routedCostUsd?: number;
 };
 
 export type UsageAggregate = {
   refreshedAt: string;
   windowDays: number;
-  totals: { inputTokens: number; outputTokens: number; cacheReadTokens: number; costUsd: number; sessions: number };
+  totals: { inputTokens: number; outputTokens: number; cacheReadTokens: number; costUsd: number; routedCostUsd?: number; sessions: number };
   byDay: DayBucket[];
   byAgent: AgentBucket[];
   topSessions: SessionRow[];   // outlier-cost sessions (>= $5 single session) plus top-10 overall
@@ -150,7 +155,26 @@ export type UsageAggregate = {
   highlights?: UsageHighlights;
   /** Non-Anthropic models reached through a router; their tokens carry no cost here. */
   routedModels?: { model: string; tokens: number }[];
+  /** How the routed models' cost was found. Absent on aggregates built before this existed. */
+  routedSpend?: RoutedSpendSummary;
 };
+
+export type RoutedSpendSummary = {
+  /** openrouter: billed figures used; unconfigured: no key; unavailable: the fetch failed with nothing cached. */
+  source: 'openrouter' | 'unconfigured' | 'unavailable';
+  billedUsd: number;
+  allocatedUsd: number;
+  estimatedUsd: number;
+  /** Part of billedUsd that is today's running total. */
+  soFarUsd?: number;
+};
+
+/** Cost shown for a bucket: list price scaled by the multiplier, plus what OpenRouter billed. */
+export function shownCost(b: { costUsd: number; routedCostUsd?: number }, mult: number): number {
+  return b.costUsd * mult + (b.routedCostUsd ?? 0);
+}
+
+type SpendSource = { configured: boolean; rows(): Promise<RoutedDaySpend[] | null> };
 
 /** Headline figures in the style of Claude Code's own stats panel. */
 export type UsageHighlights = {
@@ -256,11 +280,13 @@ export class UsageAggregator {
   private readonly jsonlDir: string;
   private readonly windowDays: number;
   private readonly prices: Pick<LivePrices, 'get' | 'ensureFresh'>;
+  private readonly spend: SpendSource;
 
-  constructor(opts: { jsonlDir?: string; windowDays?: number; prices?: Pick<LivePrices, 'get' | 'ensureFresh'> } = {}) {
+  constructor(opts: { jsonlDir?: string; windowDays?: number; prices?: Pick<LivePrices, 'get' | 'ensureFresh'>; spend?: SpendSource } = {}) {
     this.jsonlDir = opts.jsonlDir ?? DEFAULT_JSONL_DIR;
     this.windowDays = opts.windowDays ?? DEFAULT_WINDOW_DAYS;
     this.prices = opts.prices ?? livePrices;
+    this.spend = opts.spend ?? new OpenRouterSpend();
   }
 
   /** Returns cached aggregate if fresh; otherwise refreshes from disk. */
@@ -307,6 +333,7 @@ export class UsageAggregator {
     const seenResponses = new Set<string>();
     const modelTokens = new Map<string, number>();
     const routedTokens = new Map<string, number>();
+    const routedUses = new Map<string, RoutedUse>();
     const dayTokens = new Map<string, number>();
     let cacheWriteTotal = 0;
 
@@ -395,7 +422,13 @@ export class UsageAggregator {
           const allTokens = input + output + cacheRead + cacheWrite;
           cacheWriteTotal += cacheWrite;
           if (model) modelTokens.set(model, (modelTokens.get(model) ?? 0) + allTokens);
-          if (model && isRoutedModel(model)) routedTokens.set(model, (routedTokens.get(model) ?? 0) + allTokens);
+          if (model && isRoutedModel(model)) {
+            routedTokens.set(model, (routedTokens.get(model) ?? 0) + allTokens);
+            const key = `${sessionId}|${ts.slice(0, 10)}|${model}`;
+            const use = routedUses.get(key) ?? { sessionId, date: ts.slice(0, 10), model, tokens: 0 };
+            use.tokens += allTokens;
+            routedUses.set(key, use);
+          }
 
           sessionInput += input;
           sessionOutput += output;
@@ -461,6 +494,8 @@ export class UsageAggregator {
       }
     }
 
+    const routedSpend = await this.applyRoutedSpend([...routedUses.values()], cutoffIso.slice(0, 10), sessionMap, agentMap, dayMap);
+
     // Compute top session per agent
     const sessionsByAgent = new Map<string, SessionRow[]>();
     for (const s of sessionMap.values()) {
@@ -469,7 +504,7 @@ export class UsageAggregator {
       sessionsByAgent.set(s.agent, list);
     }
     for (const [agent, sessions] of sessionsByAgent) {
-      sessions.sort((a, b) => b.costUsd - a.costUsd);
+      sessions.sort((a, b) => shownCost(b, COST_MULTIPLIER) - shownCost(a, COST_MULTIPLIER));
       const top = sessions[0];
       if (top) {
         const ab = agentMap.get(agent);
@@ -477,6 +512,7 @@ export class UsageAggregator {
           sessionId: top.sessionId,
           title: top.title,
           costUsd: top.costUsd,
+          ...(top.routedCostUsd !== undefined ? { routedCostUsd: top.routedCostUsd } : {}),
           inputTokens: top.inputTokens,
           outputTokens: top.outputTokens,
         };
@@ -484,17 +520,20 @@ export class UsageAggregator {
     }
 
     // Top-N overall + outliers
-    const allSessions = [...sessionMap.values()].sort((a, b) => b.costUsd - a.costUsd);
+    const byShownCost = (a: { costUsd: number; routedCostUsd?: number }, b: { costUsd: number; routedCostUsd?: number }) =>
+      shownCost(b, COST_MULTIPLIER) - shownCost(a, COST_MULTIPLIER);
+    const allSessions = [...sessionMap.values()].sort(byShownCost);
     const topSessions = allSessions.slice(0, TOP_N_SESSIONS);
-    const outliers = allSessions.filter(s => s.costUsd >= OUTLIER_USD);
+    const outliers = allSessions.filter(s => s.costUsd + (s.routedCostUsd ?? 0) >= OUTLIER_USD);
 
     // Totals
-    const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0, sessions: sessionMap.size };
+    const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0, routedCostUsd: 0, sessions: sessionMap.size };
     for (const ab of agentMap.values()) {
       totals.inputTokens += ab.inputTokens;
       totals.outputTokens += ab.outputTokens;
       totals.cacheReadTokens += ab.cacheReadTokens;
       totals.costUsd += ab.costUsd;
+      totals.routedCostUsd += ab.routedCostUsd ?? 0;
     }
 
     // Seat-quota tracking — computed only when SEAT_QUOTA_TOKENS_PER_MONTH is set.
@@ -545,17 +584,44 @@ export class UsageAggregator {
       routedModels: [...routedTokens.entries()]
         .map(([model, tokens]) => ({ model, tokens }))
         .sort((a, b) => b.tokens - a.tokens),
+      routedSpend,
       refreshedAt: new Date().toISOString(),
       windowDays: this.windowDays,
       totals,
       byDay: [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date)),
-      byAgent: [...agentMap.values()].sort((a, b) => b.costUsd - a.costUsd),
+      byAgent: [...agentMap.values()].sort(byShownCost),
       topSessions,
       outliers,
       stale: false,
       seatQuota,
       costMultiplier: COST_MULTIPLIER,
     };
+  }
+
+  /** Adds each routed session's share of the OpenRouter bill to its session, agent and day. */
+  private async applyRoutedSpend(
+    uses: RoutedUse[],
+    firstDate: string,
+    sessionMap: Map<string, SessionRow>,
+    agentMap: Map<string, AgentBucket>,
+    dayMap: Map<string, DayBucket>,
+  ): Promise<RoutedSpendSummary> {
+    if (!this.spend.configured) return { source: 'unconfigured', billedUsd: 0, allocatedUsd: 0, estimatedUsd: 0 };
+    const rows = await this.spend.rows();
+    if (!rows) return { source: 'unavailable', billedUsd: 0, allocatedUsd: 0, estimatedUsd: 0 };
+
+    const alloc = allocateRoutedCost(uses, rows, firstDate);
+    for (const [key, usd] of alloc.bySessionDay) {
+      const [sessionId, date] = key.split('|') as [string, string];
+      const session = sessionMap.get(sessionId);
+      if (!session) continue;
+      session.routedCostUsd = (session.routedCostUsd ?? 0) + usd;
+      const agent = agentMap.get(session.agent);
+      if (agent) agent.routedCostUsd = (agent.routedCostUsd ?? 0) + usd;
+      const day = dayMap.get(date);
+      if (day) day.routedCostUsd = (day.routedCostUsd ?? 0) + usd;
+    }
+    return { source: 'openrouter', billedUsd: alloc.billedUsd, allocatedUsd: alloc.allocatedUsd, estimatedUsd: alloc.estimatedUsd, soFarUsd: alloc.soFarUsd };
   }
 }
 
@@ -622,6 +688,8 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   // enterprise chargeback review showed ~0.3-1% of list price on that plan.
   const mult = agg.costMultiplier;
   const fmtUsd = (n: number) => `$${(n * mult).toFixed(2)}`;
+  // Routed shares are what OpenRouter billed, so the multiplier is not applied to them.
+  const fmtShown = (b: { costUsd: number; routedCostUsd?: number }) => `$${shownCost(b, mult).toFixed(2)}`;
 
   const lines: string[] = [];
   lines.push(`# Token Usage — last ${agg.windowDays} days`);
@@ -671,24 +739,33 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   lines.push(`- **Output:** ${fmtTokens(agg.totals.outputTokens)} tokens`);
   lines.push(`- **Cache read:** ${fmtTokens(agg.totals.cacheReadTokens)} tokens`);
   if (mult === 1.0) {
-    lines.push(`- **Estimated cost (list price):** **${fmtUsd(agg.totals.costUsd)}** — note: this is Anthropic public list pricing; Enterprise contracts typically pay ~1% of this`);
+    lines.push(`- **Claude, estimated at list price:** **${fmtUsd(agg.totals.costUsd)}** — note: this is Anthropic public list pricing; Enterprise contracts typically pay ~1% of this`);
   } else {
     lines.push(`- **Estimated cost (× ${mult.toFixed(2)} multiplier):** **${fmtUsd(agg.totals.costUsd)}**`);
   }
   lines.push(`- **Sessions:** ${agg.totals.sessions}`);
-  if (agg.routedModels?.length) {
+  const rs = agg.routedSpend;
+  if (rs?.source === 'openrouter' && rs.billedUsd + rs.estimatedUsd > 0) {
+    const list = (agg.routedModels ?? []).map((r) => `${r.model} ${fmtTokens(r.tokens)}`).join(', ');
+    const soFar = (rs.soFarUsd ?? 0) >= 0.01 ? `, including $${rs.soFarUsd!.toFixed(2)} so far today` : '';
+    lines.push(`- **OpenRouter (billed):** **$${rs.billedUsd.toFixed(2)}**${soFar}${list ? `, for ${list} tokens` : ''}. Each day's bill is split across that day's routed sessions by token share, so per-session figures are estimates.`);
+    const unassigned = rs.billedUsd - rs.allocatedUsd;
+    if (unassigned >= 0.01) lines.push(`  - $${unassigned.toFixed(2)} of it matched no session here and is in this total only.`);
+    if (rs.estimatedUsd >= 0.01) lines.push(`  - **Plus about $${rs.estimatedUsd.toFixed(2)} not billed yet** (today), priced at the last billed day's rate.`);
+  } else if (agg.routedModels?.length) {
     const list = agg.routedModels.map((r) => `${r.model} ${fmtTokens(r.tokens)}`).join(', ');
-    lines.push(`- **Routed, not priced here:** ${list} tokens. These go through OpenRouter and are billed there, so they are left out of the dollar figures.`);
+    const why = rs?.source === 'unavailable' ? ' OpenRouter could not be reached, so their cost is missing.' : '';
+    lines.push(`- **Routed, not priced here:** ${list} tokens. These go through OpenRouter and are billed there, so they are left out of the dollar figures.${why}`);
   }
   lines.push('');
 
   // Burn-rate trend (linear extrapolation)
   if (agg.byDay.length >= 2) {
     const recent = agg.byDay.slice(-Math.min(7, agg.byDay.length));
-    const recentCost = recent.reduce((s, d) => s + d.costUsd, 0);
+    const recentCost = recent.reduce((s, d) => s + shownCost(d, mult), 0);
     const daysCovered = recent.length;
     const dailyAvg = recentCost / daysCovered;
-    lines.push(`**Burn rate (last ${daysCovered}d avg):** ${fmtUsd(dailyAvg)}/day · ${fmtTokens(recent.reduce((s, d) => s + d.inputTokens + d.outputTokens, 0) / daysCovered)} tokens/day`);
+    lines.push(`**Burn rate (last ${daysCovered}d avg):** $${dailyAvg.toFixed(2)}/day · ${fmtTokens(recent.reduce((s, d) => s + d.inputTokens + d.outputTokens, 0) / daysCovered)} tokens/day`);
     lines.push('');
   }
 
@@ -698,8 +775,8 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   lines.push('| Agent | Sessions | Input | Output | Cache read | Cost | Top session |');
   lines.push('|-------|---------:|------:|-------:|-----------:|-----:|-------------|');
   for (const ab of agg.byAgent) {
-    const top = ab.topSession ? `${ab.topSession.title.slice(0, 50)} (${fmtUsd(ab.topSession.costUsd)})` : '—';
-    lines.push(`| ${ab.agent} | ${ab.sessions} | ${fmtTokens(ab.inputTokens)} | ${fmtTokens(ab.outputTokens)} | ${fmtTokens(ab.cacheReadTokens)} | ${fmtUsd(ab.costUsd)} | ${top} |`);
+    const top = ab.topSession ? `${ab.topSession.title.slice(0, 50)} (${fmtShown(ab.topSession)})` : '—';
+    lines.push(`| ${ab.agent} | ${ab.sessions} | ${fmtTokens(ab.inputTokens)} | ${fmtTokens(ab.outputTokens)} | ${fmtTokens(ab.cacheReadTokens)} | ${fmtShown(ab)} | ${top} |`);
   }
   lines.push('');
 
@@ -709,7 +786,7 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   lines.push('| Date | Sessions | Input | Output | Cache read | Cost |');
   lines.push('|------|---------:|------:|-------:|-----------:|-----:|');
   for (const d of agg.byDay) {
-    lines.push(`| ${d.date} | ${d.sessions} | ${fmtTokens(d.inputTokens)} | ${fmtTokens(d.outputTokens)} | ${fmtTokens(d.cacheReadTokens)} | ${fmtUsd(d.costUsd)} |`);
+    lines.push(`| ${d.date} | ${d.sessions} | ${fmtTokens(d.inputTokens)} | ${fmtTokens(d.outputTokens)} | ${fmtTokens(d.cacheReadTokens)} | ${fmtShown(d)} |`);
   }
   lines.push('');
 
@@ -720,7 +797,7 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
     lines.push('| Date | Agent | Session | Cost | Input | Output |');
     lines.push('|------|-------|---------|-----:|------:|-------:|');
     for (const s of agg.outliers) {
-      lines.push(`| ${s.startTs.slice(0, 10)} | ${s.agent} | ${s.title.slice(0, 60)} | ${fmtUsd(s.costUsd)} | ${fmtTokens(s.inputTokens)} | ${fmtTokens(s.outputTokens)} |`);
+      lines.push(`| ${s.startTs.slice(0, 10)} | ${s.agent} | ${s.title.slice(0, 60)} | ${fmtShown(s)} | ${fmtTokens(s.inputTokens)} | ${fmtTokens(s.outputTokens)} |`);
     }
     lines.push('');
   }
@@ -732,7 +809,7 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   lines.push('|-----:|------|-------|---------|-----:|');
   for (let i = 0; i < agg.topSessions.length; i++) {
     const s = agg.topSessions[i]!;
-    lines.push(`| ${i + 1} | ${s.startTs.slice(0, 10)} | ${s.agent} | ${s.title.slice(0, 60)} | ${fmtUsd(s.costUsd)} |`);
+    lines.push(`| ${i + 1} | ${s.startTs.slice(0, 10)} | ${s.agent} | ${s.title.slice(0, 60)} | ${fmtShown(s)} |`);
   }
 
   return lines.join('\n');
