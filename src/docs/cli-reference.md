@@ -188,7 +188,7 @@ collab reminder add <agent> "<prompt>" --cadence 10m [--from <name>] [--skip-if-
 **What the agent sees:**
 ```
 [reminder #42 from dashboard]: Please commit your changes
-Mark done when complete: collab reminder done 42
+This reminder recurs automatically. Run `collab reminder done 42` only to stop it for good.
 ```
 
 **List reminders:**
@@ -201,7 +201,7 @@ collab reminder list [--agent <name>]
 collab reminder done <id>
 ```
 
-Completing the active reminder promotes the next pending one in the queue.
+Reminders recur on their own cadence and fire independently; `done` deletes the reminder to stop it.
 
 **Cancel:**
 ```
