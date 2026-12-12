@@ -823,24 +823,13 @@ describe('Database', () => {
       assert.equal(rDb.swapReminderOrder(rA.id, rB.id), false);
     });
 
-    it('getTopReminder returns lowest sort_order pending', () => {
-      // Create a fresh agent with known state
-      rDb.createAgent({ name: 'rem-agent-top', engine: 'claude', cwd: '/tmp' });
-      const first = rDb.createReminder({
-        agentName: 'rem-agent-top',
-        prompt: 'First',
-        cadenceMinutes: 5,
-      });
-      rDb.createReminder({
-        agentName: 'rem-agent-top',
-        prompt: 'Second',
-        cadenceMinutes: 5,
-      });
-
-      const top = rDb.getTopReminder('rem-agent-top');
-      assert.ok(top);
-      assert.equal(top!.id, first.id);
-      assert.equal(top!.prompt, 'First');
+    it('listDueReminders returns every due reminder for an agent, not only the top', () => {
+      rDb.createAgent({ name: 'rem-agent-all', engine: 'claude', cwd: '/tmp' });
+      const first = rDb.createReminder({ agentName: 'rem-agent-all', prompt: 'First', cadenceMinutes: 5 });
+      const second = rDb.createReminder({ agentName: 'rem-agent-all', prompt: 'Second', cadenceMinutes: 5 });
+      const ids = rDb.listDueReminders().map(d => d.id);
+      assert.ok(ids.includes(first.id));
+      assert.ok(ids.includes(second.id));
     });
 
     it('listDueReminders returns reminders where cadence elapsed', () => {

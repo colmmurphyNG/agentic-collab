@@ -123,37 +123,25 @@ describe('ReminderDispatcher', () => {
     dispatcher.stop();
   });
 
-  it('completing top reminder makes next one deliverable immediately', () => {
+  it('all due reminders for an agent fire in one tick', () => {
     db.createAgent({ name: 'dispatch-agent-seq', engine: 'claude', cwd: '/tmp' });
 
     const r1 = db.createReminder({
       agentName: 'dispatch-agent-seq',
-      prompt: 'First task',
+      prompt: 'First schedule',
       cadenceMinutes: 5,
     });
     const r2 = db.createReminder({
       agentName: 'dispatch-agent-seq',
-      prompt: 'Second task',
+      prompt: 'Second schedule',
       cadenceMinutes: 5,
     });
 
-    // First tick should deliver r1 (top reminder)
     const dispatcher = new ReminderDispatcher({ db, messageDispatcher: mockMessageDispatcher() });
     dispatcher.tick();
 
-    const afterTick1 = db.getReminder(r1.id)!;
-    assert.ok(afterTick1.lastDeliveredAt !== null);
-
-    // r2 is not the top reminder, so it should not have been delivered
-    const afterTick1R2 = db.getReminder(r2.id)!;
-    assert.equal(afterTick1R2.lastDeliveredAt, null);
-
-    // Complete r1 — now r2 becomes the top reminder
-    db.completeReminder(r1.id);
-
-    // r2 has never been delivered, so it should be due now
-    const due = db.listDueReminders();
-    assert.ok(due.some(d => d.id === r2.id));
+    assert.ok(db.getReminder(r1.id)!.lastDeliveredAt !== null, 'r1 delivered');
+    assert.ok(db.getReminder(r2.id)!.lastDeliveredAt !== null, 'r2 delivered, not gated behind r1');
 
     // Clean up
     db.deleteReminder(r1.id);

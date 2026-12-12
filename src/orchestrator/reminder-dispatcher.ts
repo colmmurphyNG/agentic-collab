@@ -51,7 +51,8 @@ export class ReminderDispatcher {
       }
 
       const creator = reminder.createdBy || 'system';
-      const envelope = `[reminder #${reminder.id} from ${creator}]: ${reminder.prompt}\nMark done when complete: collab reminder done ${reminder.id}`;
+      // Recurs automatically; `done` deletes it, so only offer it as a way to stop.
+      const envelope = `[reminder #${reminder.id} from ${creator}]: ${reminder.prompt}\nThis reminder recurs automatically. Run \`collab reminder done ${reminder.id}\` only to stop it for good.`;
 
       // Show reminder in dashboard thread
       const displayMessage = `Reminder #${reminder.id}: ${reminder.prompt}`;

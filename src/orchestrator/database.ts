@@ -1153,14 +1153,6 @@ export class Database {
     return true;
   }
 
-  getTopReminder(agentName: string): Reminder | undefined {
-    const row = this.db.prepare(
-      "SELECT * FROM reminders WHERE agent_name = ? AND status = 'pending' ORDER BY sort_order ASC LIMIT 1"
-    ).get(agentName) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    return mapReminderRow(row);
-  }
-
   updateReminder(id: number, opts: { prompt?: string; cadenceMinutes?: number; skipIfActive?: boolean }): Reminder | undefined {
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -1183,15 +1175,9 @@ export class Database {
   }
 
   listDueReminders(): Reminder[] {
-    // For each agent, find their top pending reminder where cadence has elapsed
+    // Every pending reminder fires on its own cadence; sort_order is display-only.
     const rows = this.db.prepare(`
       SELECT r.* FROM reminders r
-      INNER JOIN (
-        SELECT agent_name, MIN(sort_order) AS min_order
-        FROM reminders
-        WHERE status = 'pending'
-        GROUP BY agent_name
-      ) top ON r.agent_name = top.agent_name AND r.sort_order = top.min_order
       WHERE r.status = 'pending'
         AND (r.last_delivered_at IS NULL
              OR (julianday('now') - julianday(r.last_delivered_at)) * 86400.0 >= r.cadence_minutes * 60)
