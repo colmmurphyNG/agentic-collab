@@ -6,7 +6,7 @@ Zero-dependency orchestrator for AI coding agents via tmux. Node 24 native TypeS
 
 ```bash
 ./start.sh          # orchestrator (host :8001 → container :3000) + proxy (host :3100)
-node --test 'src/**/*.test.ts'  # 1308 tests (measured 2026-08-18)
+node --test --test-timeout=300000 'src/**/*.test.ts'  # 1308 tests (measured 2026-08-18)
 npx tsc --noEmit    # type check
 ```
 
@@ -76,8 +76,8 @@ Spin up parallel instances of an existing persona on isolated git worktrees:
 ## Testing
 
 ```bash
-node --test 'src/**/*.test.ts'           # all tests
-node --test --watch 'src/**/*.test.ts'   # watch mode
+node --test --test-timeout=300000 'src/**/*.test.ts' # all tests
+node --test --test-timeout=300000 --watch 'src/**/*.test.ts'   # watch mode
 node --test src/orchestrator/*.test.ts   # subset
 ```
 
