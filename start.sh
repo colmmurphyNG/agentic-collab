@@ -323,12 +323,20 @@ if command -v docker &>/dev/null; then
       info "  Last built SHA:     ${LAST_BUILD_SHA:-unknown}"
       info "  Force build flag:   $FORCE_BUILD"
       info "  Decision:           $([ "$SHOULD_BUILD" = true ] && echo BUILD || echo SKIP) ($BUILD_REASON)"
+      if [ "$SHOULD_BUILD" = true ]; then
+        info "  Base image:         pull latest, cached copy if offline"
+      fi
     fi
 
     if [ "$SHOULD_BUILD" = true ]; then
       info "Rebuilding orchestrator image: $BUILD_REASON"
       if [ "$DRY_RUN" = false ]; then
-        docker compose build
+        # Pull the base image so its OS security fixes arrive; without --pull the
+        # build reuses whatever copy was first downloaded, indefinitely.
+        if ! docker compose build --pull; then
+          warn "Could not pull a fresh base image (offline?); building from the cached copy"
+          docker compose build
+        fi
         info "Orchestrator image built"
         if [ -n "$CURRENT_SHA" ]; then
           echo "$CURRENT_SHA" > "$SCRIPT_DIR/.build-image-sha"
