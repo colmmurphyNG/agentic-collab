@@ -100,6 +100,7 @@ describe('start.sh — --dry-run with build-flag overrides', () => {
     assert.match(result.stdout, /Force build flag:\s+yes/);
     assert.match(result.stdout, /Decision:\s+BUILD/);
     assert.match(result.stdout, /--build flag/);
+    assert.match(result.stdout, /Base image:\s+pull latest, cached copy if offline/);
     // Should NOT have actually built — dry-run guards the docker compose build call.
     assert.doesNotMatch(result.stdout, /Orchestrator image built/);
     // Should announce dry-run exit before health check.
@@ -112,6 +113,7 @@ describe('start.sh — --dry-run with build-flag overrides', () => {
     assert.match(result.stdout, /Force build flag:\s+no/);
     assert.match(result.stdout, /Decision:\s+SKIP/);
     assert.match(result.stdout, /--no-build flag/);
+    assert.doesNotMatch(result.stdout, /Base image:/);
     // Should NOT have built and should NOT have started anything.
     assert.doesNotMatch(result.stdout, /Orchestrator image built/);
     assert.doesNotMatch(result.stdout, /Orchestrator starting via Docker Compose/);
