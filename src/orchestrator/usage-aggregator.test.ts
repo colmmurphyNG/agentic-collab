@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { UsageAggregator, renderUsageMarkdown, MODEL_PRICING, computeStreaks, windowCutoffMs } from './usage-aggregator.ts';
+import { UsageAggregator, renderUsageMarkdown, MODEL_PRICING, computeStreaks, windowCutoffMs, calcCost, normalizeModelId, isRoutedModel, readTokenUsage } from './usage-aggregator.ts';
 
 
 function makeFixtureJsonl(events: object[]): string {
@@ -232,8 +232,76 @@ describe('UsageAggregator', () => {
     assert.equal(MODEL_PRICING['claude-sonnet-4-6']!.output, 15);
     assert.equal(MODEL_PRICING['claude-haiku-4-5']!.input, 1);
     assert.equal(MODEL_PRICING['claude-haiku-4-5']!.output, 5);
-    assert.equal(MODEL_PRICING['claude-opus-4-7']!.input, 15);
-    assert.equal(MODEL_PRICING['claude-opus-4-7']!.output, 75);
+    assert.equal(MODEL_PRICING['claude-opus-4-7']!.input, 5);
+    assert.equal(MODEL_PRICING['claude-opus-4-7']!.output, 25);
+  });
+
+  it('prices every current Claude model the agents run', () => {
+    for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']) {
+      assert.ok(MODEL_PRICING[id], `${id} is missing from MODEL_PRICING`);
+    }
+    assert.deepEqual(MODEL_PRICING['claude-opus-5-5'], { input: 4, output: 20, cacheRead: 0.2 });
+    assert.deepEqual(MODEL_PRICING['claude-sonnet-5-5'], { input: 2, output: 10, cacheRead: 0.1 });
+  });
+
+  it('counts routed models as tokens but not dollars, and lists them', async () => {
+    const slugDir = join(tmpDir, '-Users-test-routed');
+    mkdirSync(slugDir);
+    const ts = nowIso(0);
+    writeFileSync(join(slugDir, 'session-r.jsonl'), makeFixtureJsonl([
+      { type: 'custom-title', customTitle: 'dd', sessionId: 'session-r' },
+      { type: 'assistant', timestamp: ts, message: { id: 'm1', model: 'deepseek/deepseek-v4.1-flash-1017', usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } } },
+      { type: 'assistant', timestamp: ts, message: { id: 'm2', model: 'claude-opus-5-5', usage: { input_tokens: 1_000_000, output_tokens: 0 } } },
+    ]));
+
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    assert.equal(agg.totals.inputTokens, 2_000_000, 'routed tokens still count as tokens');
+    assert.ok(Math.abs(agg.totals.costUsd - 4) < 1e-9, `only the Opus 5.5 input is priced, got ${agg.totals.costUsd}`);
+    assert.deepEqual(agg.routedModels, [{ model: 'deepseek/deepseek-v4.1-flash-1017', tokens: 2_000_000 }]);
+    assert.match(renderUsageMarkdown(agg), /Routed, not priced here:\*\* deepseek\/deepseek-v4\.1-flash-1017 2M tokens/);
+  });
+});
+
+describe('model pricing helpers', () => {
+  it('normalizes the [1m] suffix, aliases and the OpenRouter anthropic/ form', () => {
+    assert.equal(normalizeModelId('claude-opus-5-5[1m]'), 'claude-opus-5-5');
+    assert.equal(normalizeModelId('sonnet'), 'claude-sonnet-5-5');
+    assert.equal(normalizeModelId('anthropic/claude-sonnet-5.5'), 'claude-sonnet-5-5');
+    assert.equal(normalizeModelId('deepseek/deepseek-v4.1-flash-1017'), 'deepseek/deepseek-v4.1-flash-1017');
+  });
+
+  it('treats non-Anthropic router models as routed, and Claude ids as not routed', () => {
+    assert.equal(isRoutedModel('deepseek/deepseek-v4.1-flash-1017'), true);
+    assert.equal(isRoutedModel('~deepseek/deepseek-flash-latest'), true);
+    assert.equal(isRoutedModel('moonshotai/kimi-k2.7-code'), true);
+    assert.equal(isRoutedModel('anthropic/claude-opus-5.5'), false);
+    assert.equal(isRoutedModel('claude-opus-5-5'), false);
+    assert.equal(isRoutedModel('<synthetic>'), false);
+    assert.equal(isRoutedModel(null), false);
+  });
+
+  it('splits cache writes into 5-minute and 1-hour parts', () => {
+    assert.deepEqual(
+      readTokenUsage({ input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 60 } }),
+      { input: 1, output: 2, cacheRead: 3, cacheWrite5m: 40, cacheWrite1h: 60 },
+    );
+    assert.deepEqual(
+      readTokenUsage({ cache_creation_input_tokens: 50 }),
+      { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 50, cacheWrite1h: 0 },
+      'no breakdown means all 5-minute',
+    );
+  });
+
+  it('prices cache writes at 1.25x (5-minute) and 2x (1-hour) the input rate', () => {
+    const u = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 1_000_000, cacheWrite1h: 1_000_000 };
+    // Opus 5.5 input $4: 1.25 * 4 + 2 * 4 = $13
+    assert.ok(Math.abs(calcCost(u, 'claude-opus-5-5') - 13) < 1e-9);
+  });
+
+  it('prices unknown Claude ids at the highest current rate and routed ids at zero', () => {
+    const u = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+    assert.equal(calcCost(u, 'claude-future-9'), 8);
+    assert.equal(calcCost(u, 'moonshotai/kimi-k2.7-code'), 0);
   });
 });
 
