@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, realpathSync
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Database } from './database.ts';
-import { createRouter, scratchIndexerState, routeTelegramMessage, pruneJunkFiles, isJunkFile, type RouteContext } from './routes.ts';
+import { createRouter, scratchIndexerState, routeTelegramMessage, pruneJunkFiles, isJunkFile, isPublicRead, type RouteContext } from './routes.ts';
 import { recordTelegramInbound, listTelegramRoutes, _resetTelegramRoutes } from './telegram-routing.ts';
 import type { TelegramDispatcher } from './telegram.ts';
 import { WebSocketServer } from '../shared/websocket-server.ts';
@@ -711,9 +711,54 @@ describe('API Routes — Auth', () => {
     return { status: resp.status, data };
   }
 
-  it('GET requests bypass auth', async () => {
-    const { status } = await apiAuth('GET', '/api/agents');
+  it('GET without token returns 401', async () => {
+    for (const path of ['/api/agents', '/api/decisions', '/api/todos', '/api/queue', '/api/personas']) {
+      const { status } = await apiAuth('GET', path);
+      assert.equal(status, 401, path);
+    }
+  });
+
+  it('GET with wrong token returns 401', async () => {
+    const { status } = await apiAuth('GET', '/api/agents', undefined, 'wrong-secret');
+    assert.equal(status, 401);
+  });
+
+  it('GET with correct token succeeds', async () => {
+    const { status } = await apiAuth('GET', '/api/agents', undefined, SECRET);
     assert.equal(status, 200);
+  });
+
+  it('GET with the dashboard cookie succeeds', async () => {
+    const resp = await fetch(`http://localhost:${port}/api/agents`, {
+      headers: { cookie: `conductor_token=${encodeURIComponent(SECRET)}` },
+    });
+    assert.equal(resp.status, 200);
+  });
+
+  it('health probe, dashboard shell and docs stay open without a token', async () => {
+    const { status } = await apiAuth('GET', '/api/orchestrator/status');
+    assert.equal(status, 200);
+    const shell = await fetch(`http://localhost:${port}/dashboard`);
+    assert.equal(shell.status, 200);
+    assert.match(await shell.text(), /Dashboard/);
+    const docs = await fetch(`http://localhost:${port}/docs`);
+    await docs.arrayBuffer();
+    assert.notEqual(docs.status, 401);
+  });
+
+  it('browser navigation to a gated page without a token gets the sign-in page, not JSON', async () => {
+    const resp = await fetch(`http://localhost:${port}/usage`, { headers: { accept: 'text/html' } });
+    assert.equal(resp.status, 401);
+    assert.match(await resp.text(), /Not signed in/);
+  });
+
+  it('isPublicRead allows only the probe, the dashboard shell and assets, and docs', () => {
+    for (const p of ['/api/orchestrator/status', '/dashboard', '/dashboard/assets/state.ts', '/docs', '/docs/api']) {
+      assert.equal(isPublicRead(p), true, p);
+    }
+    for (const p of ['/api/agents', '/pages/x', '/dashboardx', '/dashboard/../api/agents', '/docsx', '/scratch', '/']) {
+      assert.equal(isPublicRead(p), false, p);
+    }
   });
 
   it('POST without token returns 401', async () => {
@@ -809,7 +854,9 @@ describe('API Routes — Rate Limiting', () => {
   it('GET requests are not rate limited', async () => {
     // GET should work unlimited times
     for (let i = 0; i < 10; i++) {
-      const resp = await fetch(`http://localhost:${port}/api/agents`);
+      const resp = await fetch(`http://localhost:${port}/api/agents`, {
+        headers: { authorization: `Bearer ${SECRET}` },
+      });
       assert.equal(resp.status, 200);
     }
   });
