@@ -342,6 +342,61 @@ describe('HealthMonitor', () => {
       assert.deepEqual(recycled, ['tok-override']);
     });
 
+    describe('ctx_parse_miss diagnostic', () => {
+      function missEvents(name: string): Array<{ candidateLines: string[] }> {
+        return db.getEvents(name, 20)
+          .filter(e => e.event === 'ctx_parse_miss')
+          .map(e => { const m = (e as { meta?: unknown }).meta; return (typeof m === 'string' ? JSON.parse(m) : m) as { candidateLines: string[] }; });
+      }
+
+      it('logs the unparsed occupancy line once, and not again while the miss persists', () => {
+        const a = agentWithBaseline('miss-novel', null, 'active');
+        const { internals } = setup(110_000);
+        const pane = 'Opus 5.5\n   Context window 88% full\n> ';
+        internals.recordContextPercent(a, pane);
+        internals.recordContextPercent(a, pane);
+        const events = missEvents('miss-novel');
+        assert.equal(events.length, 1, 'deduped per episode');
+        assert.deepEqual(events[0]!.candidateLines, ['Context window 88% full']);
+        assert.equal(db.getAgent('miss-novel')!.lastContextPct, null, 'parsing is unchanged');
+      });
+
+      it('re-arms after a successful parse', () => {
+        const a = agentWithBaseline('miss-rearm', null, 'active');
+        const { internals } = setup(110_000);
+        internals.recordContextPercent(a, 'Context window 88% full\n> ');
+        internals.recordContextPercent(a, 'Opus 5.5  ctx: 25% used · 102k in context\n> ');
+        internals.recordContextPercent(a, 'Context window 91% full\n> ');
+        assert.equal(missEvents('miss-rearm').length, 2);
+      });
+
+      it('does not log when the printed ctx line parses', () => {
+        const a = agentWithBaseline('miss-ok', null, 'active');
+        const { internals } = setup(110_000);
+        internals.recordContextPercent(a, 'Opus 5.5  ctx: 25% used · 102k in context\n> ');
+        assert.equal(missEvents('miss-ok').length, 0);
+      });
+
+      it('does not log when no occupancy line is shown', () => {
+        const a = agentWithBaseline('miss-none', null, 'active');
+        const { internals } = setup(110_000);
+        internals.recordContextPercent(a, '✶ Enchanting… (down 44.1k tokens)\n> ');
+        assert.equal(missEvents('miss-none').length, 0);
+      });
+
+      it('does not log for prose that embeds a % near occupancy words', () => {
+        const a = agentWithBaseline('miss-prose', null, 'active');
+        const { internals } = setup(110_000);
+        internals.recordContextPercent(a, [
+          '  My own context is at 99% - compacting now per the 70% threshold.',
+          '  5:02 AM, "1% until auto-compact" confirms near-compaction. The',
+          '  4. agent -- 346596kB RSS (2.1%mem). Pane: idle, just auto-compacted;',
+          '> ',
+        ].join('\n'));
+        assert.equal(missEvents('miss-prose').length, 0);
+      });
+    });
+
     describe('baseline capture', () => {
       const pane = (pct: number) => `Opus 5\nctx: ${pct}% used\n> `;
 

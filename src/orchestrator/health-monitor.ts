@@ -228,6 +228,8 @@ export class HealthMonitor {
   private recycleNudgeEnabled = HealthMonitor.AUTO_RECYCLE_NUDGE;
   /** Agents already nudged in their current threshold crossing. */
   private readonly recycleNudged = new Set<string>();
+  /** Agents with a ctx_parse_miss already logged this episode; cleared when a reading parses. */
+  private readonly ctxParseMissLogged = new Set<string>();
   /**
    * Cool-down between auto-recycles for the same agent. Defense-in-depth so
    * a cold-start ctx spike right after spawn doesn't immediately re-trigger.
@@ -713,7 +715,11 @@ export class HealthMonitor {
       contextPct = contextResult.contextPct;
     }
 
-    if (contextPct === null) return;
+    if (contextPct === null) {
+      this.logContextParseMiss(agent.name, paneOutput);
+      return;
+    }
+    this.ctxParseMissLogged.delete(agent.name);
 
     // Re-read the agent to avoid stale version conflicts from the poll snapshot
     const latest = this.db.getAgent(agent.name);
@@ -748,6 +754,42 @@ export class HealthMonitor {
     // safe (subsequent calls just see state ≠ idle and skip).
     this.maybeTriggerAutoRecycle({ ...latest, baselineTokens }, contextPct, tokens);
     this.maybeTriggerIdleReset(latest, contextPct, tokens);
+  }
+
+  /**
+   * Log a ctx_parse_miss event when the pane shows a standalone occupancy-looking line
+   * that no parser read, so a status-line format change is visible instead of silent.
+   * Once per episode per agent; a successful parse re-arms it. No occupancy-looking
+   * line means no event, since an absent reading is then expected.
+   * candidateLines are raw status-bar text: do not export them outside the events table.
+   */
+  private logContextParseMiss(agentName: string, paneOutput: string): void {
+    if (this.ctxParseMissLogged.has(agentName)) return;
+    const candidateLines = HealthMonitor.occupancyCandidateLines(paneOutput);
+    if (candidateLines.length === 0) return;
+    this.ctxParseMissLogged.add(agentName);
+    this.db.logEvent(agentName, 'ctx_parse_miss', undefined, { candidateLines });
+  }
+
+  /**
+   * Lines in the status-bar region that look like an occupancy indicator: a % that opens
+   * or closes the line with occupancy wording. Prose that mentions a % mid-sentence
+   * (e.g. "my context is at 99% now") does not qualify. Deliberately broader than the
+   * parsers, so a changed format still matches.
+   */
+  private static occupancyCandidateLines(paneOutput: string): string[] {
+    const lines = paneOutput.split('\n');
+    return lines
+      .slice(Math.max(0, lines.length - 20))
+      .map(l => l.trim().replace(/^[^\w%]+/, ''))
+      .filter(t => {
+        if (!/\d\s*%/.test(t)) return false;
+        if (!/context|ctx|auto-?compact|until|window|remaining|left|used|full/i.test(t)) return false;
+        const starts = /^(?:context\b|ctx\b|\d+\s*%)/i.test(t);
+        const ends = /(?:\d\s*%|\b(?:full|left|remaining|used|compact)\b)$/i.test(t);
+        return starts && ends;
+      })
+      .slice(0, 6);
   }
 
   /**
