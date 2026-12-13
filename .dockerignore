@@ -1,0 +1,5 @@
+# The image needs only src/ and package.json (see Dockerfile). Without this file the
+# classic builder (no buildx plugin) uploads the whole repo, scratch/ included, as context.
+*
+!src/
+!package.json
