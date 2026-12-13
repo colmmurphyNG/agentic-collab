@@ -171,6 +171,20 @@ export function rewriteForGateway(cmd: string, gatewaySettingsPath: string, mode
 }
 
 /**
+ * Env the overlay sets for one agent only: `agentEnv: { "<agent>": { KEY: "value" } }`.
+ * Applied after the shared env, so one agent can differ (e.g. its subagent model).
+ * Conductor reads it; it is stripped before the overlay reaches Claude Code.
+ * Non-string values are dropped, since settings env takes strings only.
+ */
+function agentEnvFor(overlay: Settings, agentName: string): Record<string, string> {
+  const all = overlay['agentEnv'];
+  if (!all || typeof all !== 'object' || Array.isArray(all)) return {};
+  const mine = (all as Record<string, unknown>)[agentName];
+  if (!mine || typeof mine !== 'object' || Array.isArray(mine)) return {};
+  return Object.fromEntries(Object.entries(mine).filter((e): e is [string, string] => typeof e[1] === 'string'));
+}
+
+/**
  * Write the agent's merged settings file for a route and return its host path, or
  * null when no overlay is configured. The seat file is read only if it lives
  * under the config dir (the only host directory the orchestrator can see).
@@ -183,8 +197,9 @@ export function materialiseGatewaySettings(agentName: string, cmd: string, route
   const seatReadable = seatHostPath ? toContainerConfigPath(seatHostPath) : null;
   const seat = seatReadable ? readJsonObject(seatReadable) ?? {} : {};
 
-  const { models: _models, ...overlaySettings } = overlay;
-  const merged: Settings = { ...seat, ...overlaySettings, env: { ...(seat.env ?? {}), ...(overlay.env ?? {}) } };
+  const { models: _models, agentEnv: _agentEnv, ...overlaySettings } = overlay;
+  const env = { ...(seat.env ?? {}), ...(overlay.env ?? {}), ...agentEnvFor(overlay, agentName) };
+  const merged: Settings = { ...seat, ...overlaySettings, env };
 
   const dirName = `${route}-settings`;
   const dir = join(containerConfigDir(), dirName);

@@ -197,6 +197,28 @@ describe('gateway settings on disk', () => {
       assert.equal('models' in written, false);
     });
 
+    it('applies agentEnv to the named agent only, after the shared env, and keeps it out of the settings', () => {
+      const orOverlay = {
+        env: { ANTHROPIC_BASE_URL: 'https://openrouter.ai/api', CLAUDE_CODE_SUBAGENT_MODEL: 'anthropic/claude-sonnet-5.5' },
+        agentEnv: { 'pwa-3840': { CLAUDE_CODE_SUBAGENT_MODEL: '@preset/kimi-code-cheap', BAD: 7 }, other: 'not-an-object' },
+      };
+      writeFileSync(join(dir, 'openrouter-settings.json'), JSON.stringify(orOverlay));
+
+      applyRoute({ name: 'pwa-3840', engine: 'claude', route: 'openrouter' }, SEAT_CMD);
+      const mine = JSON.parse(readFileSync(join(dir, 'openrouter-settings', 'pwa-3840.json'), 'utf-8'));
+      assert.deepEqual(mine.env, { ANTHROPIC_BASE_URL: 'https://openrouter.ai/api', CLAUDE_CODE_SUBAGENT_MODEL: '@preset/kimi-code-cheap' });
+      assert.equal('agentEnv' in mine, false);
+
+      applyRoute({ name: 'qa', engine: 'claude', route: 'openrouter' }, SEAT_CMD);
+      const theirs = JSON.parse(readFileSync(join(dir, 'openrouter-settings', 'qa.json'), 'utf-8'));
+      assert.deepEqual(theirs.env, orOverlay.env);
+      assert.equal('agentEnv' in theirs, false);
+
+      applyRoute({ name: 'other', engine: 'claude', route: 'openrouter' }, SEAT_CMD);
+      const other = JSON.parse(readFileSync(join(dir, 'openrouter-settings', 'other.json'), 'utf-8'));
+      assert.deepEqual(other.env, orOverlay.env);
+    });
+
     it('launches an openrouter agent on the seat when only the gateway is set up', () => {
       writeFileSync(join(dir, 'gateway-settings.json'), JSON.stringify(overlay));
       assert.equal(applyRoute(agent('openrouter'), SEAT_CMD), SEAT_CMD);
