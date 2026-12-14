@@ -18,9 +18,11 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { livePrices, ratesFor, type LivePrices } from './model-prices.ts';
 
 /**
- * Per-million-token list prices in USD (Anthropic public pricing, 2026-11).
+ * Built-in per-million-token list prices in USD (Anthropic public pricing, 2026-11),
+ * used when OpenRouter's live list (model-prices.ts) has no entry or cannot be fetched.
  * Cache writes are priced from `input`: 5-minute writes at 1.25x, 1-hour writes at 2x.
  */
 export const MODEL_PRICING: Record<string, { input: number; output: number; cacheRead: number }> = {
@@ -200,12 +202,21 @@ const SEAT_QUOTA_TOKENS_PER_MONTH = process.env['SEAT_QUOTA_TOKENS_PER_MONTH']
 const SEAT_QUOTA_ALERT_THRESHOLD_PCT = parseFloat(process.env['SEAT_QUOTA_ALERT_THRESHOLD_PCT'] || '80');
 
 
-/** List-price cost in USD. Routed (non-Anthropic) models return 0; the router bills them. */
-export function calcCost(u: TokenUsage, model: string | null): number {
+/**
+ * List-price cost in USD of one request: the live price when there is one,
+ * else the built-in table. Routed (non-Anthropic) models return 0; the router bills them.
+ */
+export function calcCost(u: TokenUsage, model: string | null, prices: Pick<LivePrices, 'get'> = livePrices): number {
   if (isRoutedModel(model)) return 0;
-  const p = (model && MODEL_PRICING[normalizeModelId(model)]) || UNKNOWN_PRICING;
-  const cacheWrite = (u.cacheWrite5m * CACHE_WRITE_5M_MULT + u.cacheWrite1h * CACHE_WRITE_1H_MULT) * p.input;
-  return (u.input * p.input + u.output * p.output + u.cacheRead * p.cacheRead + cacheWrite) / 1_000_000;
+  const id = model ? normalizeModelId(model) : '';
+  const live = id ? prices.get(id) : undefined;
+  const promptTokens = u.input + u.cacheRead + u.cacheWrite5m + u.cacheWrite1h;
+  const fallback = MODEL_PRICING[id] ?? UNKNOWN_PRICING;
+  const r = live
+    ? ratesFor(live, promptTokens)
+    : { ...fallback, cacheWrite5m: fallback.input * CACHE_WRITE_5M_MULT, cacheWrite1h: fallback.input * CACHE_WRITE_1H_MULT };
+  return (u.input * r.input + u.output * r.output + u.cacheRead * r.cacheRead
+    + u.cacheWrite5m * r.cacheWrite5m + u.cacheWrite1h * r.cacheWrite1h) / 1_000_000;
 }
 
 /** Longest and current run of consecutive dates; `dates` are YYYY-MM-DD. */
@@ -244,10 +255,12 @@ export class UsageAggregator {
   private refreshing: Promise<UsageAggregate> | null = null;
   private readonly jsonlDir: string;
   private readonly windowDays: number;
+  private readonly prices: Pick<LivePrices, 'get' | 'ensureFresh'>;
 
-  constructor(opts: { jsonlDir?: string; windowDays?: number } = {}) {
+  constructor(opts: { jsonlDir?: string; windowDays?: number; prices?: Pick<LivePrices, 'get' | 'ensureFresh'> } = {}) {
     this.jsonlDir = opts.jsonlDir ?? DEFAULT_JSONL_DIR;
     this.windowDays = opts.windowDays ?? DEFAULT_WINDOW_DAYS;
+    this.prices = opts.prices ?? livePrices;
   }
 
   /** Returns cached aggregate if fresh; otherwise refreshes from disk. */
@@ -264,6 +277,7 @@ export class UsageAggregator {
 
   private async doRefresh(): Promise<UsageAggregate> {
     try {
+      await this.prices.ensureFresh();
       const result = await this.walkJsonls();
       this.cached = result;
       return result;
@@ -376,7 +390,7 @@ export class UsageAggregator {
           const tokens = readTokenUsage(usage);
           const { input, output, cacheRead } = tokens;
           const cacheWrite = tokens.cacheWrite5m + tokens.cacheWrite1h;
-          const cost = calcCost(tokens, model);
+          const cost = calcCost(tokens, model, this.prices);
 
           const allTokens = input + output + cacheRead + cacheWrite;
           cacheWriteTotal += cacheWrite;
