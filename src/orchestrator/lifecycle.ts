@@ -59,6 +59,8 @@ const POST_SPAWN_ACTIVE_DELAY_MS = parseInt(process.env['POST_SPAWN_ACTIVE_DELAY
 const POST_RENAME_TASK_DELAY_MS = parseInt(process.env['POST_RENAME_TASK_DELAY_MS'] ?? '1000', 10);
 const TASK_SUBMIT_CHECK_DELAY_MS = parseInt(process.env['TASK_SUBMIT_CHECK_DELAY_MS'] ?? '2000', 10);
 const TASK_SUBMIT_RETRIES = 2;
+const INPUT_BOX_READY_TIMEOUT_MS = parseInt(process.env['INPUT_BOX_READY_TIMEOUT_MS'] ?? '10000', 10);
+const INPUT_BOX_POLL_MS = parseInt(process.env['INPUT_BOX_POLL_MS'] ?? '500', 10);
 const INTERRUPT_KEY_DELAY_MS = parseInt(process.env['INTERRUPT_KEY_DELAY_MS'] ?? '300', 10);
 const PASTE_INGEST_DELAY_MAX_MS = parseInt(process.env['PASTE_INGEST_DELAY_MAX_MS'] ?? '12000', 10);
 
@@ -523,9 +525,53 @@ function preferOnDiskSessionId(
 // Extracted from spawn/resume/reload to reduce duplication.
 
 /**
- * Sleep, then inject the engine's /rename command (if any) into the tmux session.
+ * Claude Code fills an empty input box with a dim suggestion such as `Try "refactor x.ts"`,
+ * and capture-pane keeps it as plain text.
+ */
+export function boxLooksEmpty(box: string): boolean {
+  return box === '' || /^Try "/.test(box);
+}
+
+/** The input box text, null when no box is drawn, undefined when the capture itself failed. */
+async function captureInputBox(ctx: LifecycleContext, proxyId: string, tmuxSession: string): Promise<string | null | undefined> {
+  const cap = await ctx.proxyDispatch(proxyId, { action: 'capture', sessionName: tmuxSession, lines: 30 });
+  if (!cap.ok || typeof cap.data !== 'string') return undefined;
+  return inputBoxText(cap.data);
+}
+
+/** Poll until the input box is drawn. Returns its text, or null if it never appeared in time. */
+export async function waitForInputBox(
+  ctx: LifecycleContext,
+  proxyId: string,
+  tmuxSession: string,
+  timeoutMs: number = INPUT_BOX_READY_TIMEOUT_MS,
+  pollMs: number = INPUT_BOX_POLL_MS,
+): Promise<string | null> {
+  const attempts = Math.max(1, Math.ceil(timeoutMs / Math.max(1, pollMs)) + 1);
+  for (let i = 0; i < attempts; i++) {
+    const box = await captureInputBox(ctx, proxyId, tmuxSession);
+    if (typeof box === 'string') return box;
+    if (i < attempts - 1) await sleep(pollMs);
+  }
+  return null;
+}
+
+/**
+ * Two Escapes clear a non-empty Claude Code input box. Only for a freshly launched, idle session:
+ * on a working agent Escape interrupts the turn, and on an empty box the second one opens the rewind menu.
+ */
+async function clearInputBox(ctx: LifecycleContext, proxyId: string, tmuxSession: string, keyDelayMs: number): Promise<void> {
+  await ctx.proxyDispatch(proxyId, { action: 'send_keys', sessionName: tmuxSession, keys: 'Escape' });
+  await sleep(keyDelayMs);
+  await ctx.proxyDispatch(proxyId, { action: 'send_keys', sessionName: tmuxSession, keys: 'Escape' });
+  await sleep(keyDelayMs);
+}
+
+/**
+ * Wait for the input box, then inject the engine's /rename command (if any).
  * An unsent rename must not stay in the box: the next paste (task or queued message)
- * would be appended to it and swallowed as the session name.
+ * would be appended to it and the whole box submitted as the session name, so the agent
+ * receives neither. If Enter does not take, the box is cleared and the rename typed again once.
  */
 export async function injectRename(
   ctx: LifecycleContext,
@@ -535,18 +581,24 @@ export async function injectRename(
   name: string,
   delayMs: number = RENAME_DELAY_MS,
   submitCheckMs: number = TASK_SUBMIT_CHECK_DELAY_MS,
+  readyTimeoutMs: number = INPUT_BOX_READY_TIMEOUT_MS,
+  pollMs: number = INPUT_BOX_POLL_MS,
 ): Promise<void> {
   await sleep(delayMs);
   const renameCmd = adapter.buildRenameCommand(name);
-  if (renameCmd) {
-    await ctx.proxyDispatch(proxyId, {
-      action: 'paste',
-      sessionName: tmuxSession,
-      text: renameCmd,
-      pressEnter: true,
-    });
-    await submitTaskIfStillTyped(ctx, proxyId, tmuxSession, renameCmd, TASK_SUBMIT_RETRIES, submitCheckMs);
+  if (!renameCmd) return;
+  if ((await waitForInputBox(ctx, proxyId, tmuxSession, readyTimeoutMs, pollMs)) === null) {
+    console.warn(`[lifecycle] ${tmuxSession}: no input box after ${readyTimeoutMs}ms; typing ${renameCmd} anyway`);
   }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await ctx.proxyDispatch(proxyId, { action: 'paste', sessionName: tmuxSession, text: renameCmd, pressEnter: true });
+    await submitTaskIfStillTyped(ctx, proxyId, tmuxSession, renameCmd, TASK_SUBMIT_RETRIES, submitCheckMs);
+    const box = await captureInputBox(ctx, proxyId, tmuxSession);
+    if (typeof box !== 'string' || !box.startsWith(renameCmd)) return;
+    console.warn(`[lifecycle] ${tmuxSession}: ${renameCmd} still unsent after Enter retries (attempt ${attempt}), clearing the box: ${box.slice(0, 120)}`);
+    await clearInputBox(ctx, proxyId, tmuxSession, pollMs);
+  }
+  console.error(`[lifecycle] ${tmuxSession}: ${renameCmd} never submitted; box cleared so the next paste is not swallowed`);
 }
 
 /**
@@ -562,6 +614,12 @@ export async function pasteTaskIfHookDroppedIt(
 ): Promise<void> {
   if (!task || startHookCarriesTask(hookStart)) return;
   await sleep(POST_RENAME_TASK_DELAY_MS);
+  // Pasted onto a leftover command, the task would be submitted as that command's argument.
+  const box = await captureInputBox(ctx, proxyId, tmuxSession);
+  if (typeof box === 'string' && !boxLooksEmpty(box) && box.startsWith('/')) {
+    console.warn(`[lifecycle] ${tmuxSession}: clearing leftover input before the task: ${box.slice(0, 120)}`);
+    await clearInputBox(ctx, proxyId, tmuxSession, INPUT_BOX_POLL_MS);
+  }
   await ctx.proxyDispatch(proxyId, { action: 'paste', sessionName: tmuxSession, text: task, pressEnter: true });
   await submitTaskIfStillTyped(ctx, proxyId, tmuxSession, task, TASK_SUBMIT_RETRIES, TASK_SUBMIT_CHECK_DELAY_MS);
 }
@@ -607,7 +665,8 @@ export async function submitTaskIfStillTyped(
     if (!cap.ok || typeof cap.data !== 'string') return;
     if (!taskStillTyped(cap.data, task)) {
       const box = inputBoxText(cap.data);
-      if (box) console.warn(`[lifecycle] ${tmuxSession}: input box not empty after paste of "${task.slice(0, 20)}": ${box.slice(0, 120)}`);
+      if (box === null) console.warn(`[lifecycle] ${tmuxSession}: no input box visible after paste of "${task.slice(0, 20)}"`);
+      else if (!boxLooksEmpty(box)) console.warn(`[lifecycle] ${tmuxSession}: input box not empty after paste of "${task.slice(0, 20)}": ${box.slice(0, 120)}`);
       return;
     }
     console.warn(`[lifecycle] ${tmuxSession}: "${task.slice(0, 20)}" still unsent after paste, pressing Enter (attempt ${i + 1})`);

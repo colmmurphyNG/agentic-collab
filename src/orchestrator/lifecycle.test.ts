@@ -360,7 +360,7 @@ describe('Lifecycle', () => {
     const NEW_ID = 'acbc5499-5a68-41d9-8970-424fe3804d90';
 
     // The pane shows the id only from the Nth read on, as when /status renders late.
-    // Counts only the start hook's reads; the post-rename submit check also captures.
+    // Counts reads before the rename: the start hook's, plus one by the rename's wait for the input box.
     function ctxWithLatePane(showFrom: number): { ctx: LifecycleContext; reads: () => number } {
       let reads = 0;
       let renamed = false;
@@ -374,7 +374,7 @@ describe('Lifecycle', () => {
             if (command.action === 'paste' && command.text?.startsWith('/rename')) renamed = true;
             if (command.action === 'capture') {
               if (!renamed) reads++;
-              return { ok: true, data: reads >= showFrom ? `Session ID: ${NEW_ID}\n` : '> \n' };
+              return { ok: true, data: (reads >= showFrom ? `Session ID: ${NEW_ID}\n` : '') + '❯ \n' };
             }
             return { ok: true };
           },
@@ -394,7 +394,7 @@ describe('Lifecycle', () => {
       await spawnAgent(late.ctx, { name: 'cap-late', engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
 
       assert.equal(db.getAgent('cap-late')?.capturedVars?.['SESSION_ID'], NEW_ID);
-      assert.equal(late.reads(), 3, 'reading must stop at the first match');
+      assert.equal(late.reads(), 4, 'reading must stop at the first match');
       assert.equal(db.getEvents('cap-late', 50).some(e => e.event === 'capture_miss'), false);
     });
 
@@ -409,7 +409,7 @@ describe('Lifecycle', () => {
 
       await spawnAgent(never.ctx, { name: 'cap-never', engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
 
-      assert.equal(never.reads(), 3);
+      assert.equal(never.reads(), 4);
       const misses = db.getEvents('cap-never', 50).filter(e => e.event === 'capture_miss');
       assert.equal(misses.length, 1, 'one miss per step, not one per read');
     });

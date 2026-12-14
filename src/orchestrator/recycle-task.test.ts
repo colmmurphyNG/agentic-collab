@@ -1,10 +1,11 @@
+import './fast-lifecycle-delays.test-setup.ts';
 import { describe, it } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { buildRecycleTask, pasteTaskIfHookDroppedIt, inputBoxText, taskStillTyped, submitTaskIfStillTyped, injectRename } from './lifecycle.ts';
+import { buildRecycleTask, pasteTaskIfHookDroppedIt, inputBoxText, taskStillTyped, submitTaskIfStillTyped, injectRename, boxLooksEmpty, waitForInputBox } from './lifecycle.ts';
 import type { LifecycleContext } from './lifecycle.ts';
 import { startHookCarriesTask } from './hook-resolver.ts';
 import type { ProxyCommand, ProxyResponse } from '../shared/types.ts';
@@ -104,7 +105,30 @@ describe('pasteTaskIfHookDroppedIt', () => {
   it('types the task in when a custom start hook launched without it', async () => {
     const { ctx, calls } = fakeCtx();
     await pasteTaskIfHookDroppedIt(ctx, 'p1', 'agent-ben', pipelineJson, 'Your previous instance was recycled');
-    assert.deepEqual(calls[0], { action: 'paste', sessionName: 'agent-ben', text: 'Your previous instance was recycled', pressEnter: true });
+    assert.deepEqual(calls.find(c => c.action === 'paste'), { action: 'paste', sessionName: 'agent-ben', text: 'Your previous instance was recycled', pressEnter: true });
+    assert.equal(calls.filter(c => c.action === 'send_keys').length, 0);
+  });
+
+  it('clears a leftover /rename before pasting, so the task is not submitted as the session name', async () => {
+    const calls: ProxyCommand[] = [];
+    const panes = [paneWithBox('/rename ent'), paneWithBox('', '❯ Your previous instance was recycled')];
+    const ctx = { proxyDispatch: async (_id: string, cmd: ProxyCommand) => {
+      calls.push(cmd);
+      return (cmd.action === 'capture' ? { ok: true, data: panes.shift() ?? paneWithBox('') } : { ok: true }) as ProxyResponse;
+    } };
+    await pasteTaskIfHookDroppedIt(ctx as unknown as LifecycleContext, 'p1', 'agent-ent', pipelineJson, 'Your previous instance was recycled');
+    const pasteAt = calls.findIndex(c => c.action === 'paste');
+    const escapesBefore = calls.slice(0, pasteAt).filter(c => c.action === 'send_keys' && c.keys === 'Escape').length;
+    assert.equal(escapesBefore, 2);
+  });
+
+  it('leaves an empty box, including the suggestion placeholder, alone', async () => {
+    const calls: ProxyCommand[] = [];
+    const ctx = { proxyDispatch: async (_id: string, cmd: ProxyCommand) => {
+      calls.push(cmd);
+      return (cmd.action === 'capture' ? { ok: true, data: paneWithBox('Try "refactor x.ts"') } : { ok: true }) as ProxyResponse;
+    } };
+    await pasteTaskIfHookDroppedIt(ctx as unknown as LifecycleContext, 'p1', 'agent-ent', pipelineJson, 'task');
     assert.equal(calls.filter(c => c.action === 'send_keys').length, 0);
   });
 
@@ -214,21 +238,88 @@ describe('injectRename', () => {
   const enters = (calls: ProxyCommand[]) => calls.filter(c => c.action === 'send_keys' && c.keys === 'Enter').length;
 
   it('presses Enter again when the rename is left unsent, so the next paste is not appended to it', async () => {
-    const { ctx, calls } = captureCtx([paneWithBox('/rename pwa'), paneWithBox('')]);
-    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0);
-    assert.deepEqual(calls[0], { action: 'paste', sessionName: 'agent-pwa', text: '/rename pwa', pressEnter: true });
+    const { ctx, calls } = captureCtx([paneWithBox(''), paneWithBox('/rename pwa'), paneWithBox('')]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 0, 0);
+    assert.deepEqual(calls.find(c => c.action === 'paste'), { action: 'paste', sessionName: 'agent-pwa', text: '/rename pwa', pressEnter: true });
     assert.equal(enters(calls), 1);
   });
 
   it('presses nothing when the rename went through', async () => {
     const { ctx, calls } = captureCtx([paneWithBox('')]);
-    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 0, 0);
     assert.equal(enters(calls), 0);
   });
 
   it('does nothing for an engine without a rename command', async () => {
     const { ctx, calls } = captureCtx([]);
-    await injectRename(ctx, 'p1', 'agent-x', { buildRenameCommand: () => null }, 'x', 0, 0);
+    await injectRename(ctx, 'p1', 'agent-x', { buildRenameCommand: () => null }, 'x', 0, 0, 0, 0);
     assert.equal(calls.length, 0);
+  });
+  const escapes = (calls: ProxyCommand[]) => calls.filter(c => c.action === 'send_keys' && c.keys === 'Escape').length;
+  const pastes = (calls: ProxyCommand[]) => calls.filter(c => c.action === 'paste').length;
+
+  it('waits for the input box to be drawn before typing the rename', async () => {
+    const { ctx, calls } = captureCtx(['Loading...', 'Loading...', paneWithBox('Try "fix lint"'), paneWithBox('')]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 1000, 0);
+    const pasteAt = calls.findIndex(c => c.action === 'paste');
+    assert.equal(calls.slice(0, pasteAt).filter(c => c.action === 'capture').length, 3);
+  });
+
+  it('still types the rename when the box never appears, rather than hang', async () => {
+    const { ctx, calls } = captureCtx(Array(10).fill('Loading...'));
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 2, 1);
+    assert.ok(pastes(calls) >= 1);
+  });
+
+  it('clears the box and types the rename again when Enter never takes', async () => {
+    const stuck = paneWithBox('/rename pwa');
+    // ready, then 2 submit checks + 1 verify still stuck, then the retry goes through
+    const { ctx, calls } = captureCtx([paneWithBox(''), stuck, stuck, stuck, paneWithBox('')]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 0, 0);
+    assert.equal(escapes(calls), 2);
+    assert.equal(pastes(calls), 2);
+  });
+
+  it('leaves the box cleared when the rename fails both times', async () => {
+    const stuck = paneWithBox('/rename pwa');
+    const { ctx, calls } = captureCtx([paneWithBox(''), ...Array(6).fill(stuck)]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 0, 0);
+    assert.equal(pastes(calls), 2);
+    assert.equal(escapes(calls), 4);
+    assert.equal(calls.at(-1)?.action, 'send_keys');
+  });
+
+  it('treats a rename with other text appended to it as stuck', async () => {
+    const glued = paneWithBox(`/rename pwa${TASK}`);
+    const { ctx, calls } = captureCtx([paneWithBox(''), glued, glued, glued, paneWithBox('')]);
+    await injectRename(ctx, 'p1', 'agent-pwa', adapter, 'pwa', 0, 0, 0, 0);
+    assert.equal(escapes(calls), 2);
+  });
+});
+
+describe('boxLooksEmpty', () => {
+  it('is true for an empty box and for the suggestion placeholder', () => {
+    assert.equal(boxLooksEmpty(''), true);
+    assert.equal(boxLooksEmpty('Try "refactor mock-server.ts"'), true);
+  });
+
+  it('is false for typed text', () => {
+    assert.equal(boxLooksEmpty('/rename ent'), false);
+    assert.equal(boxLooksEmpty('Try harder'), false);
+  });
+});
+
+describe('waitForInputBox', () => {
+  it('returns null after the timeout when no box appears, without polling forever', async () => {
+    let captures = 0;
+    const ctx = { proxyDispatch: async () => { captures++; return { ok: true, data: 'Loading...' } as ProxyResponse; } };
+    assert.equal(await waitForInputBox(ctx as unknown as LifecycleContext, 'p1', 'agent-x', 3, 1), null);
+    assert.equal(captures, 4);
+  });
+
+  it('keeps polling through a failed capture', async () => {
+    const replies = [{ ok: false }, { ok: true, data: paneWithBox('') }];
+    const ctx = { proxyDispatch: async () => (replies.shift() ?? { ok: false }) as ProxyResponse };
+    assert.equal(await waitForInputBox(ctx as unknown as LifecycleContext, 'p1', 'agent-x', 10, 0), '');
   });
 });
