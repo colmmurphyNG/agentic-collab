@@ -1,3 +1,4 @@
+import './fast-lifecycle-delays.test-setup.ts';
 import { UsagePoller } from './usage-poller.ts';
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
