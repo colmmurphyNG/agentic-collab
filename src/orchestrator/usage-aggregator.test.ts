@@ -4,6 +4,10 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UsageAggregator, renderUsageMarkdown, MODEL_PRICING, computeStreaks, windowCutoffMs, calcCost, normalizeModelId, isRoutedModel, readTokenUsage } from './usage-aggregator.ts';
+import type { ModelPrice } from './model-prices.ts';
+
+/** Never fetches, so tests price from the built-in table. */
+const builtInOnly = { get: (): ModelPrice | undefined => undefined, ensureFresh: async () => {} };
 
 
 function makeFixtureJsonl(events: object[]): string {
@@ -44,7 +48,7 @@ describe('UsageAggregator', () => {
       },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     assert.equal(agg.totals.inputTokens, 3000);
     assert.equal(agg.totals.outputTokens, 1500);
     assert.equal(agg.totals.cacheReadTokens, 200);
@@ -73,7 +77,7 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: ts, message: { model: 'claude-sonnet-4-6', usage: { input_tokens: 300, output_tokens: 150 } } },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     const agents = agg.byAgent.map(a => a.agent);
     assert.ok(agents.includes('brain'), 'should include brain agent');
     assert.ok(agents.includes('tl'), 'should include tl agent');
@@ -91,7 +95,7 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: nowIso(0), message: { model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 50 } } },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     assert.equal(agg.totals.inputTokens, 100, 'should only include events inside window');
     assert.equal(agg.totals.outputTokens, 50);
   });
@@ -109,14 +113,14 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: nowIso(0), message: { model: 'claude-sonnet-4-6', usage: { input_tokens: 1000, output_tokens: 500 } } },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     assert.equal(agg.outliers.length, 1, 'one outlier (the expensive session)');
     assert.equal(agg.outliers[0]!.sessionId, 'expensive');
     assert.ok(agg.outliers[0]!.costUsd > 14, 'expensive session should cost > $14');
   });
 
   it('returns stale cache when refresh fails (graceful degradation)', async () => {
-    const agg = new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 });
+    const agg = new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly });
     // First successful aggregate
     const slugDir = join(tmpDir, '-Users-stale-test');
     mkdirSync(slugDir);
@@ -144,7 +148,7 @@ describe('UsageAggregator', () => {
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     utimesSync(oldPath, thirtyDaysAgo, thirtyDaysAgo);
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     assert.equal(agg.totals.inputTokens, 100, 'the old file is not read, even though its contents claim an in-window event');
   });
 
@@ -158,7 +162,7 @@ describe('UsageAggregator', () => {
     let resolved = false;
     let ranWhilePending = false;
     setImmediate(() => { ranWhilePending = !resolved; });
-    await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate().then(() => { resolved = true; });
+    await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate().then(() => { resolved = true; });
     assert.ok(ranWhilePending, 'a queued callback must run before the walk finishes');
   });
 
@@ -176,7 +180,7 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: ts, requestId: 'req_2', message: { id: 'msg_2', model: 'claude-opus-5-5', usage } },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     assert.equal(agg.totals.outputTokens, 200);
     assert.equal(agg.totals.cacheReadTokens, 2000);
     assert.equal(agg.highlights?.cacheWriteTokens, 100);
@@ -201,7 +205,7 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: yesterday, message: { id: 'd', model: '<synthetic>', usage: { input_tokens: 0, output_tokens: 10_000 } } },
     ]));
 
-    const h = (await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate()).highlights!;
+    const h = (await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate()).highlights!;
     assert.equal(h.favouriteModel, 'claude-opus-5-5', 'synthetic entries are not a model choice');
     assert.equal(h.longestSession?.title, 'long-one');
     assert.ok(h.longestSession!.durationMs >= 23 * 60 * 60 * 1000);
@@ -254,7 +258,7 @@ describe('UsageAggregator', () => {
       { type: 'assistant', timestamp: ts, message: { id: 'm2', model: 'claude-opus-5-5', usage: { input_tokens: 1_000_000, output_tokens: 0 } } },
     ]));
 
-    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7 }).aggregate();
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly }).aggregate();
     assert.equal(agg.totals.inputTokens, 2_000_000, 'routed tokens still count as tokens');
     assert.ok(Math.abs(agg.totals.costUsd - 4) < 1e-9, `only the Opus 5.5 input is priced, got ${agg.totals.costUsd}`);
     assert.deepEqual(agg.routedModels, [{ model: 'deepseek/deepseek-v4.1-flash-1017', tokens: 2_000_000 }]);
@@ -302,6 +306,49 @@ describe('model pricing helpers', () => {
     const u = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
     assert.equal(calcCost(u, 'claude-future-9'), 8);
     assert.equal(calcCost(u, 'moonshotai/kimi-k2.7-code'), 0);
+  });
+
+  it('prefers the live price list, including its cache-write rates, over the built-in table', () => {
+    const live = new Map<string, ModelPrice>([['claude-opus-5-5', { input: 3, output: 15, cacheRead: 0.3, cacheWrite5m: 3.5, cacheWrite1h: 7 }]]);
+    const prices = { get: (m: string) => live.get(m) };
+    const u = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite5m: 1_000_000, cacheWrite1h: 1_000_000 };
+    assert.ok(Math.abs(calcCost(u, 'anthropic/claude-opus-5.5', prices) - (3 + 15 + 0.3 + 3.5 + 7)) < 1e-9);
+    // A model the live list lacks still uses the built-in table: Sonnet 5.5 is 2 + 10 + 0.1 + 2.5 + 4.
+    assert.ok(Math.abs(calcCost(u, 'claude-sonnet-5-5', prices) - 18.6) < 1e-9);
+  });
+
+  it('applies the long-prompt tier when one request reaches its threshold', () => {
+    const haiku: ModelPrice = {
+      input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.2,
+      long: { minPromptTokens: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite5m: 0.625, cacheWrite1h: 1 },
+    };
+    const prices = { get: () => haiku };
+    const short = { input: 10_000, output: 1_000_000, cacheRead: 89_999, cacheWrite5m: 0, cacheWrite1h: 0 };
+    const long = { ...short, cacheRead: 90_000 };
+    assert.ok(Math.abs(calcCost(short, 'claude-haiku-5-5', prices) - (0.001 + 0.5 + 0.00089999)) < 1e-9);
+    assert.ok(Math.abs(calcCost(long, 'claude-haiku-5-5', prices) - (0.005 + 2.5 + 0.0045)) < 1e-9);
+  });
+});
+
+describe('UsageAggregator live prices', () => {
+  it('refreshes the price list before a walk and prices events with it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-live-'));
+    try {
+      mkdirSync(join(dir, 'proj'));
+      writeFileSync(join(dir, 'proj', 's1.jsonl'), makeFixtureJsonl([
+        { type: 'assistant', timestamp: nowIso(), sessionId: 's1', message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 1_000_000, output_tokens: 0 } } },
+      ]));
+      let refreshed = 0;
+      const prices = {
+        get: (m: string): ModelPrice | undefined => (m === 'claude-opus-5-5' ? { input: 1, output: 1, cacheRead: 1, cacheWrite5m: 1, cacheWrite1h: 1 } : undefined),
+        ensureFresh: async () => { refreshed++; },
+      };
+      const agg = await new UsageAggregator({ jsonlDir: dir, windowDays: 7, prices }).aggregate();
+      assert.equal(refreshed, 1);
+      assert.ok(Math.abs(agg.totals.costUsd - 1) < 1e-9, `got ${agg.totals.costUsd}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
