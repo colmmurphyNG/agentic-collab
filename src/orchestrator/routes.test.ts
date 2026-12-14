@@ -1748,6 +1748,57 @@ describe('API Routes — /api/notify (H1: delivery receipts)', () => {
 
     assert.notEqual(a.data.notifyId, b.data.notifyId, 'two distinct calls must get two distinct notifyIds');
   });
+
+  describe('afterReply (no second copy to a chat the reply already reached)', () => {
+    beforeEach(() => { _resetTelegramRoutes(); });
+    after(() => { _resetTelegramRoutes(); });
+
+    it('skips the destination the reply auto-forwarded to', async () => {
+      db.createDestination({ name: 'notify-tg-5', type: 'telegram', config: { botToken: 't5', chatId: '46' } });
+      recordTelegramInbound('tl', 'notify-tg-5', '46');
+
+      const { data } = await api('POST', '/api/notify', { message: 'once', agent: 'tl', afterReply: true });
+
+      assert.equal(sendCalls.length, 0);
+      assert.equal(data.attempted, 0);
+    });
+
+    it('still sends to other destinations', async () => {
+      db.createDestination({ name: 'notify-tg-6', type: 'telegram', config: { botToken: 't6', chatId: '47' } });
+      db.createDestination({ name: 'notify-tg-7', type: 'telegram', config: { botToken: 't7', chatId: '48' } });
+      recordTelegramInbound('tl', 'notify-tg-6', '47');
+
+      await api('POST', '/api/notify', { message: 'once', agent: 'tl', afterReply: true });
+
+      assert.deepEqual(sendCalls.map(c => c.chatId), ['48']);
+    });
+
+    it('sends when the agent has no active route', async () => {
+      db.createDestination({ name: 'notify-tg-8', type: 'telegram', config: { botToken: 't8', chatId: '49' } });
+
+      await api('POST', '/api/notify', { message: 'hi', agent: 'tl', afterReply: true });
+
+      assert.equal(sendCalls.length, 1);
+    });
+
+    it('sends without afterReply even when a route is active (notify on a message to another agent)', async () => {
+      db.createDestination({ name: 'notify-tg-9', type: 'telegram', config: { botToken: 't9', chatId: '50' } });
+      recordTelegramInbound('tl', 'notify-tg-9', '50');
+
+      await api('POST', '/api/notify', { message: 'hi', agent: 'tl' });
+
+      assert.equal(sendCalls.length, 1);
+    });
+
+    it('sends when the active route belongs to a different agent', async () => {
+      db.createDestination({ name: 'notify-tg-10', type: 'telegram', config: { botToken: 't10', chatId: '51' } });
+      recordTelegramInbound('sfcc', 'notify-tg-10', '51');
+
+      await api('POST', '/api/notify', { message: 'hi', agent: 'tl', afterReply: true });
+
+      assert.equal(sendCalls.length, 1);
+    });
+  });
 });
 
 describe('API Routes — /scratch (R: render-only endpoint)', () => {

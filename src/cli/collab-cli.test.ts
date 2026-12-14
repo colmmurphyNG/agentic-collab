@@ -353,3 +353,33 @@ describe('collab update', () => {
     assert.match(out, /posted update #5/);
   });
 });
+
+describe('collab send operator --notify', () => {
+  it('marks the notify call afterReply so Telegram gets one copy, not two', async () => {
+    const { createServer } = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const received: Array<{ url?: string; body?: any }> = [];
+    const server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        received.push({ url: req.url, body: raw ? JSON.parse(raw) : undefined });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+    const child = spawn(COLLAB_BIN, ['send', 'operator', '--topic', 't', '--notify', 'normal', 'hello'], {
+      env: { ...process.env, ORCHESTRATOR_URL: `http://127.0.0.1:${port}`, COLLAB_AGENT: 'tl' },
+    });
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    const code = await new Promise((r) => child.on('close', r));
+    server.close();
+    assert.equal(code, 0, out);
+    assert.deepEqual(received.map(r => r.url), ['/api/dashboard/reply', '/api/notify']);
+    assert.equal(received[1]!.body.afterReply, true);
+    assert.equal(received[1]!.body.agent, 'tl');
+  });
+});

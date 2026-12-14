@@ -3595,11 +3595,16 @@ route('DELETE', '/api/telegram/routes/:agent', async (req, res, match, ctx) => {
 // ── Notify ──
 
 route('POST', '/api/notify', async (req, res, _match, ctx) => {
-  const body = await readJson<{ agent?: string; message?: string; priority?: string }>(req);
+  const body = await readJson<{ agent?: string; message?: string; priority?: string; afterReply?: boolean }>(req);
   const agent = body.agent;
   const message = body.message;
   const priority = body.priority ?? 'normal';
   if (!message) return json(res, 400, { error: 'message required' });
+
+  // `afterReply` means the same text was just posted to /api/dashboard/reply,
+  // which already auto-forwarded it to the agent's active Telegram chat.
+  // Sending it there again would deliver every message twice.
+  const forwardedRoute = body.afterReply === true && agent ? getActiveTelegramRoute(agent) : null;
 
   // Generate a correlation id so log lines for this notification's destinations
   // can be threaded together. Returned in the response so callers can correlate
@@ -3619,6 +3624,10 @@ route('POST', '/api/notify', async (req, res, _match, ctx) => {
       if (dest.type === 'telegram') {
         const botToken = dest.config['botToken'] as string;
         const chatId = dest.config['chatId'] as string;
+        if (forwardedRoute && forwardedRoute.destName === dest.name && String(forwardedRoute.chatId) === String(chatId)) {
+          console.log(`[notify] notify_id=${notifyId} skipped dest=${dest.name} reason=already_forwarded_by_reply`);
+          continue;
+        }
         attempted++;
         const ok = await ctx.telegramDispatcher.send(botToken, chatId, text, notifyId);
         if (ok) sent++;
