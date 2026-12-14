@@ -19,21 +19,82 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-/** Per-million-token pricing in USD. Public Anthropic pricing as of 2026-05. */
+/**
+ * Per-million-token list prices in USD (Anthropic public pricing, 2026-11).
+ * Cache writes are priced from `input`: 5-minute writes at 1.25x, 1-hour writes at 2x.
+ */
 export const MODEL_PRICING: Record<string, { input: number; output: number; cacheRead: number }> = {
-  // Sonnet 4.6
+  'claude-fable-5-2': { input: 8, output: 40, cacheRead: 0.2 },
+  'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.2 },
+  'claude-opus-5': { input: 5, output: 25, cacheRead: 0.5 },
+  'claude-opus-4-8': { input: 5, output: 25, cacheRead: 0.5 },
+  'claude-opus-4-7': { input: 5, output: 25, cacheRead: 0.5 },
+  'claude-opus-4-6': { input: 5, output: 25, cacheRead: 0.5 },
+  'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.1 },
+  'claude-sonnet-5': { input: 2, output: 10, cacheRead: 0.2 },
   'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.3 },
-  // Opus 4.7
-  'claude-opus-4-7': { input: 15, output: 75, cacheRead: 1.5 },
-  // Haiku 4.5
+  'claude-haiku-5-5': { input: 0.1, output: 0.5, cacheRead: 0.01 },
   'claude-haiku-4-5': { input: 1, output: 5, cacheRead: 0.1 },
-  // 1M-context flavours (same pricing as base)
-  'claude-opus-4-7[1m]': { input: 15, output: 75, cacheRead: 1.5 },
-  'claude-sonnet-4-6[1m]': { input: 3, output: 15, cacheRead: 0.3 },
 };
 
-/** Pricing for unknown models — conservative Opus default so we don't under-report. */
-const UNKNOWN_PRICING = { input: 15, output: 75, cacheRead: 1.5 };
+const CACHE_WRITE_5M_MULT = 1.25;
+const CACHE_WRITE_1H_MULT = 2;
+
+/** Claude Code's short model aliases. */
+const MODEL_ALIASES: Record<string, string> = {
+  opus: 'claude-opus-5-5',
+  sonnet: 'claude-sonnet-5-5',
+  haiku: 'claude-haiku-5-5',
+  fable: 'claude-fable-5-2',
+};
+
+/** Unknown Claude models use the most expensive current rate, so cost is never under-reported. */
+const UNKNOWN_PRICING = MODEL_PRICING['claude-fable-5-2']!;
+
+/**
+ * Maps the model id a transcript records to a MODEL_PRICING key. Handles the
+ * `[1m]` context suffix, aliases, and OpenRouter's `anthropic/claude-opus-5.5` form.
+ */
+export function normalizeModelId(model: string): string {
+  let m = model.trim().toLowerCase().replace(/\[1m\]$/, '');
+  if (m.startsWith('anthropic/')) m = m.slice('anthropic/'.length).replace(/\./g, '-');
+  return MODEL_ALIASES[m] ?? m;
+}
+
+/**
+ * True for a non-Anthropic model reached through a router such as OpenRouter
+ * (e.g. `deepseek/deepseek-v4.1-flash`). The router bills these at its own
+ * prices, so Claude list prices must not be applied to them.
+ */
+export function isRoutedModel(model: string | null): boolean {
+  if (!model) return false;
+  const m = normalizeModelId(model);
+  return !m.startsWith('claude-') && /[/~]/.test(m);
+}
+
+export type TokenUsage = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+};
+
+/** Splits a transcript usage block's cache writes into 5-minute and 1-hour parts. */
+export function readTokenUsage(usage: Record<string, unknown>): TokenUsage {
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const total = num(usage['cache_creation_input_tokens']);
+  const detail = usage['cache_creation'] as Record<string, unknown> | undefined;
+  const oneHour = detail ? Math.min(num(detail['ephemeral_1h_input_tokens']), total) : 0;
+  return {
+    input: num(usage['input_tokens']),
+    output: num(usage['output_tokens']),
+    cacheRead: num(usage['cache_read_input_tokens']),
+    // Without a breakdown, treat every write as 5-minute (the API default).
+    cacheWrite5m: total - oneHour,
+    cacheWrite1h: oneHour,
+  };
+}
 
 export type DayBucket = {
   date: string;             // YYYY-MM-DD
@@ -85,6 +146,8 @@ export type UsageAggregate = {
   seatQuota: SeatQuotaReport | null; // null when SEAT_QUOTA_TOKENS_PER_MONTH unset
   costMultiplier: number;      // applied to displayed dollar figures; defaults to 1.0
   highlights?: UsageHighlights;
+  /** Non-Anthropic models reached through a router; their tokens carry no cost here. */
+  routedModels?: { model: string; tokens: number }[];
 };
 
 /** Headline figures in the style of Claude Code's own stats panel. */
@@ -137,10 +200,12 @@ const SEAT_QUOTA_TOKENS_PER_MONTH = process.env['SEAT_QUOTA_TOKENS_PER_MONTH']
 const SEAT_QUOTA_ALERT_THRESHOLD_PCT = parseFloat(process.env['SEAT_QUOTA_ALERT_THRESHOLD_PCT'] || '80');
 
 
-/** Cost = sum across token-types × per-million pricing. */
-function calcCost(input: number, output: number, cacheRead: number, model: string | null): number {
-  const p = (model && MODEL_PRICING[model]) || UNKNOWN_PRICING;
-  return (input * p.input + output * p.output + cacheRead * p.cacheRead) / 1_000_000;
+/** List-price cost in USD. Routed (non-Anthropic) models return 0; the router bills them. */
+export function calcCost(u: TokenUsage, model: string | null): number {
+  if (isRoutedModel(model)) return 0;
+  const p = (model && MODEL_PRICING[normalizeModelId(model)]) || UNKNOWN_PRICING;
+  const cacheWrite = (u.cacheWrite5m * CACHE_WRITE_5M_MULT + u.cacheWrite1h * CACHE_WRITE_1H_MULT) * p.input;
+  return (u.input * p.input + u.output * p.output + u.cacheRead * p.cacheRead + cacheWrite) / 1_000_000;
 }
 
 /** Longest and current run of consecutive dates; `dates` are YYYY-MM-DD. */
@@ -227,6 +292,7 @@ export class UsageAggregator {
     // block), each repeating the same usage. Count each response once.
     const seenResponses = new Set<string>();
     const modelTokens = new Map<string, number>();
+    const routedTokens = new Map<string, number>();
     const dayTokens = new Map<string, number>();
     let cacheWriteTotal = 0;
 
@@ -307,15 +373,15 @@ export class UsageAggregator {
             seenResponses.add(key);
           }
 
-          const input = (usage['input_tokens'] as number) || 0;
-          const output = (usage['output_tokens'] as number) || 0;
-          const cacheRead = (usage['cache_read_input_tokens'] as number) || 0;
-          const cacheWrite = (usage['cache_creation_input_tokens'] as number) || 0;
-          const cost = calcCost(input, output, cacheRead, model);
+          const tokens = readTokenUsage(usage);
+          const { input, output, cacheRead } = tokens;
+          const cacheWrite = tokens.cacheWrite5m + tokens.cacheWrite1h;
+          const cost = calcCost(tokens, model);
 
           const allTokens = input + output + cacheRead + cacheWrite;
           cacheWriteTotal += cacheWrite;
           if (model) modelTokens.set(model, (modelTokens.get(model) ?? 0) + allTokens);
+          if (model && isRoutedModel(model)) routedTokens.set(model, (routedTokens.get(model) ?? 0) + allTokens);
 
           sessionInput += input;
           sessionOutput += output;
@@ -462,6 +528,9 @@ export class UsageAggregator {
 
     return {
       highlights,
+      routedModels: [...routedTokens.entries()]
+        .map(([model, tokens]) => ({ model, tokens }))
+        .sort((a, b) => b.tokens - a.tokens),
       refreshedAt: new Date().toISOString(),
       windowDays: this.windowDays,
       totals,
@@ -593,6 +662,10 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
     lines.push(`- **Estimated cost (× ${mult.toFixed(2)} multiplier):** **${fmtUsd(agg.totals.costUsd)}**`);
   }
   lines.push(`- **Sessions:** ${agg.totals.sessions}`);
+  if (agg.routedModels?.length) {
+    const list = agg.routedModels.map((r) => `${r.model} ${fmtTokens(r.tokens)}`).join(', ');
+    lines.push(`- **Routed, not priced here:** ${list} tokens. These go through OpenRouter and are billed there, so they are left out of the dollar figures.`);
+  }
   lines.push('');
 
   // Burn-rate trend (linear extrapolation)
