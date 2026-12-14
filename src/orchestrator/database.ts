@@ -780,6 +780,20 @@ export class Database {
     return rows.map(r => r['target_agent'] as string);
   }
 
+  /**
+   * Whether the agent itself sent anything (to the operator, a peer, a decision or an update)
+   * at or after `sinceIso`. System-written rows filed under the agent do not count.
+   */
+  agentSentMessageSince(agentName: string, sinceIso: string): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 FROM dashboard_messages
+      WHERE agent = ? AND direction = 'from_agent' AND created_at >= ?
+        AND message NOT LIKE '[system]%' AND COALESCE(topic, '') <> 'system'
+      LIMIT 1
+    `).get(agentName, sinceIso);
+    return row !== undefined;
+  }
+
   getDeliverableMessages(agentName: string): PendingMessage[] {
     const rows = this.db.prepare(`
       SELECT * FROM pending_messages
