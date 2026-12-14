@@ -283,7 +283,7 @@ async function dispatchSend({ target, topic, message, replyReminder, inReplyTo, 
     await api('POST', '/api/dashboard/reply', { agent, message: formattedMessage, topic });
     console.log('sent');
     if (notify) {
-      await api('POST', '/api/notify', { agent, message: formattedMessage, priority: notify }).catch(() => {});
+      await api('POST', '/api/notify', { agent, message: formattedMessage, priority: notify, afterReply: true }).catch(() => {});
     }
     return;
   }
