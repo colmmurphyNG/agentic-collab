@@ -14,5 +14,9 @@
     "test:watch": "node --test --test-timeout=300000 --watch 'src/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
     "screenshot": "node scripts/capture-screenshots.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.3"
   }
 }
