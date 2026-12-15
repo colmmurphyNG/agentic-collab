@@ -183,4 +183,16 @@ describe('decisions (routes)', () => {
     assert.ok(all.length >= 1 && all.every((d) => d.agentName === 'backend'));
     assert.equal((await api('GET', '/api/decisions?status=bogus')).status, 400);
   });
+
+  it('reads one decision by number whoever raised it, 404 when missing, 400 when not a number', async () => {
+    const created = (await api('POST', '/api/decisions', { ...good, topic: 'show-me' })).data as Decision;
+    const { status, data } = await api('GET', `/api/decisions/${created.id}`);
+    assert.equal(status, 200);
+    assert.equal(data.id, created.id);
+    assert.equal(data.agentName, 'frontend');
+    assert.equal(data.topic, 'show-me');
+    assert.deepEqual(data.options, created.options);
+    assert.equal((await api('GET', '/api/decisions/999999')).status, 404);
+    assert.equal((await api('GET', '/api/decisions/abc')).status, 400);
+  });
 });

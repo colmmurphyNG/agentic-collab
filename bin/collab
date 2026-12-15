@@ -511,8 +511,8 @@ cmd('tmux', 'tmux <agent> -- <tmux args...>', 'Run a constrained tmux command ag
 
 // ── Decisions ──
 
-cmd('decide', 'decide --topic <t> "<question>" --option <key>="<label>" ... [--action-steps <key>="<steps>"] [--recommend <key>] [--blocking]  |  decide list [--all]  |  decide withdraw <id>',
-  'Raise a decision for the operator to answer from the Decisions tab', async (args) => {
+cmd('decide', 'decide --topic <t> "<question>" --option <key>="<label>" ... [--action-steps <key>="<steps>"] [--recommend <key>] [--blocking]  |  decide list [--all]  |  decide show <id>  |  decide withdraw <id>',
+  'Raise a decision for the operator to answer from the Decisions tab. list shows only decisions you raised; show reads anyone\'s by number', async (args) => {
   const me = agentName();
   if (args[0] === 'list') {
     const all = args.includes('--all');
@@ -521,6 +521,16 @@ cmd('decide', 'decide --topic <t> "<question>" --option <key>="<label>" ... [--a
     const rows = await api('GET', `/api/decisions?status=${all ? 'all' : 'open'}&agent=${encodeURIComponent(me)}`);
     if (!rows.length) { console.log(all ? 'no decisions' : 'no open decisions'); return; }
     for (const d of rows) console.log(`#${d.id} [${d.status}${d.blocking ? ', blocking' : ''}] ${d.topic}: ${d.question}${d.answer ? `\n    answer: ${d.answer}` : ''}`);
+    return;
+  }
+  if (args[0] === 'show') {
+    const id = parseInt(args[1], 10);
+    if (!args[1] || isNaN(id) || args.length > 2) { console.error('usage: collab decide show <id>'); process.exit(1); }
+    const d = await api('GET', `/api/decisions/${id}`);
+    console.log(`#${d.id} [${d.status}${d.blocking ? ', blocking' : ''}] raised by ${d.agentName} on ${d.createdAt}, topic ${d.topic}`);
+    console.log(`  ${d.question}`);
+    for (const o of d.options) console.log(`  (${o.key}) ${o.label}${o.key === d.recommended ? '  <- recommended' : ''}`);
+    if (d.answer) console.log(`  answer${d.answeredAt ? ` (${d.answeredAt})` : ''}: ${d.answer}`);
     return;
   }
   if (args[0] === 'withdraw') {

@@ -151,7 +151,8 @@ Raise a decision when you need the operator to choose. It appears in the dashboa
 ```bash
 collab decide --topic issue-42 "Ship the fix behind a flag?" \
   --option a="Yes, flag defaults off" --option b="No, ship it on" --recommend a --blocking
-collab decide list          # your open decisions (--all for answered and withdrawn too)
+collab decide list          # open decisions YOU raised (--all for answered and withdrawn too); never other agents'
+collab decide show 3120     # any agent's decision by number: question, options, state, answer
 collab decide withdraw 12   # no longer needed
 ```
 
