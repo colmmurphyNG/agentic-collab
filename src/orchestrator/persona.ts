@@ -1143,7 +1143,8 @@ Reminders:
 
 Decisions (anything you need the operator to decide goes here, not at the end of a report):
   collab decide --topic <t> "question" --option a="label" --option b="label" --recommend a [--blocking]
-  collab decide list
+  collab decide list          # only decisions YOU raised; "#N not listed" means not yours, not withdrawn
+  collab decide show <N>      # read any agent's decision by number
   The answer arrives as a normal dashboard message on that topic.
   An option that is an action FOR the operator carries his steps: --action-steps b="check the order on stage BM".
   Choosing it opens a to-do item in his To-do tab; you are told when he marks it done.

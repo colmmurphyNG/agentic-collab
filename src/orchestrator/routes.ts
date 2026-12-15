@@ -3106,6 +3106,15 @@ route('GET', '/api/decisions', async (req, res, _match, ctx) => {
   json(res, 200, ctx.db.listDecisions({ status: status as 'open', agentName: agent }));
 });
 
+// Any agent may read any one decision, so a lead can point a specialist at "#N".
+route('GET', '/api/decisions/:id', async (_req, res, match, ctx) => {
+  const id = parseInt(match.pathname.groups['id']!, 10);
+  if (isNaN(id)) return json(res, 400, { error: 'Invalid decision ID' });
+  const decision = ctx.db.getDecision(id);
+  if (!decision) return json(res, 404, { error: `No decision #${id}` });
+  json(res, 200, decision);
+});
+
 route('POST', '/api/decisions/:id/answer', async (req, res, match, ctx) => {
   const id = parseInt(match.pathname.groups['id']!, 10);
   if (isNaN(id)) return json(res, 400, { error: 'Invalid decision ID' });

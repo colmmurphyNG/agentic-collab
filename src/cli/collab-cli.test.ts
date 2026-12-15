@@ -175,6 +175,42 @@ describe('collab decide', () => {
   });
 });
 
+describe('collab decide show', () => {
+  it('prints any agent\'s decision with its options, recommendation and answer', async () => {
+    const { createServer } = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    let url = '';
+    const server = createServer((req, res) => {
+      url = req.url ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 3120, agentName: 'tl-ent', topic: 'sprint', question: 'Move 4372 back?', status: 'answered', blocking: false,
+        options: [{ key: 'a', label: 'Yes' }, { key: 'b', label: 'No' }], recommended: 'a',
+        answer: '(a) Yes', createdAt: '2026-12-14T10:00:00Z', answeredAt: '2026-12-14T11:00:00Z',
+      }));
+    });
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+    const child = spawn(COLLAB_BIN, ['decide', 'show', '3120'], {
+      env: { ...process.env, ORCHESTRATOR_URL: `http://127.0.0.1:${port}`, COLLAB_AGENT: 'cs' },
+    });
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    const code = await new Promise((r) => child.on('close', r));
+    server.close();
+    assert.equal(code, 0, out);
+    assert.equal(url, '/api/decisions/3120');
+    assert.match(out, /#3120 \[answered\] raised by tl-ent/);
+    assert.match(out, /\(a\) Yes {2}<- recommended/);
+    assert.match(out, /answer \(2026-12-14T11:00:00Z\): \(a\) Yes/);
+  });
+
+  it('rejects a missing or non-numeric id', () => {
+    assert.match(runCollab(['decide', 'show']).stderr, /usage: collab decide show/);
+    assert.match(runCollab(['decide', 'show', 'x']).stderr, /usage: collab decide show/);
+  });
+});
+
 describe('collab decide --action-steps', () => {
   it('attaches steps to their option and rejects an unknown or malformed key', async () => {
     const { createServer } = await import('node:http');
