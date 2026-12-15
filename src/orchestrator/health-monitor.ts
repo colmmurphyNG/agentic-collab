@@ -228,6 +228,11 @@ export class HealthMonitor {
   private recycleNudgeEnabled = HealthMonitor.AUTO_RECYCLE_NUDGE;
   /** Agents already nudged in their current threshold crossing. */
   private readonly recycleNudged = new Set<string>();
+  /**
+   * Agents back from an auto-recycle whose lead has not been told yet, with the
+   * second-resolution UTC time the recycle finished. Checked on the first idle.
+   */
+  private readonly pendingRecycleNotice = new Map<string, string>();
   /** Agents with a ctx_parse_miss already logged this episode; cleared when a reading parses. */
   private readonly ctxParseMissLogged = new Set<string>();
   /**
@@ -941,15 +946,16 @@ export class HealthMonitor {
   }
 
   /**
-   * Tell the agent's lead it is back, so anything parked for the fresh session gets
-   * checked rather than waiting unseen. Skips a lead that is not a registered agent.
+   * Tell the agent's lead it came back from a recycle and went idle without sending
+   * anything, so parked work gets re-sent rather than waiting unseen. Skips a lead
+   * that is not a registered agent.
    */
   notifyLeadOfRecycle(agent: AgentRecord): void {
     const lead = this.recycleLead(agent);
     if (!lead || !this.db.getAgent(lead)) return;
     const text =
-      `[system] ${agent.name} is back after an automatic recycle. Its new session was told to do its owed work first. ` +
-      'If you left it anything to pick up, check that it starts; re-send the brief if it goes idle without doing it.';
+      `[system] ${agent.name} is back after an automatic recycle and went idle without sending anything. ` +
+      'If you left it anything to pick up, re-send the brief.';
     const dashMsg = this.db.addDashboardMessage(lead, 'to_agent', text, {
       topic: 'recycle-ready',
       sourceAgent: 'system',
@@ -964,6 +970,23 @@ export class HealthMonitor {
     this.onSystemMessageQueued(lead);
   }
 
+  /**
+   * On the first idle after an auto-recycle, tell the lead only if the agent sent
+   * nothing since it came back. An agent that reported in has already told the lead
+   * it is back; one that went quiet may have dropped its restart steps.
+   */
+  settleRecycleNotice(agentName: string): void {
+    const since = this.pendingRecycleNotice.get(agentName);
+    if (since === undefined) return;
+    this.pendingRecycleNotice.delete(agentName);
+    if (this.db.agentSentMessageSince(agentName, since)) {
+      this.db.logEvent(agentName, 'recycle_lead_notice_skipped', undefined, { since });
+      return;
+    }
+    const agent = this.db.getAgent(agentName);
+    if (agent) this.notifyLeadOfRecycle(agent);
+  }
+
   private async runAutoRecycle(agentName: string): Promise<void> {
     try {
       const lifecycleCtx = this.makeLifecycleCtx();
@@ -971,7 +994,9 @@ export class HealthMonitor {
       this.recycleNudged.delete(agentName);
       this.onAgentUpdate(agentName);
       // recycleAgent returns without throwing when the recycle was interrupted.
-      if (recycled.state === 'active') this.notifyLeadOfRecycle(recycled);
+      if (recycled.state === 'active') {
+        this.pendingRecycleNotice.set(agentName, new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'));
+      }
     } catch (err) {
       console.warn(
         `[health] ${agentName}: auto-recycle failed: ${(err as Error).message}`,
@@ -1016,6 +1041,7 @@ export class HealthMonitor {
         this.db.logEvent(agent.name, 'idle_detected');
         this.onAgentUpdate(agent.name);
         this.onIdleDetected(agent.name);
+        this.settleRecycleNotice(agent.name);
       }
     } else if (agent.state === 'idle' && !isIdle) {
       const current = this.db.getAgent(agent.name);
