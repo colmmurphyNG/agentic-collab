@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { parseOwners, parseDue, owedLines, buildBoard, OPERATOR } from './board.ts';
+import { parseOwners, parseDue, owedLines, buildBoard, OPERATOR, parseNext5Line, readNext5, NEXT5_FILE } from './board.ts';
 
 const known = new Set(['tl', 'tl-ent', 'qa', 'pwa', 'sfcc', 'brain', 'ben']);
 
@@ -109,5 +109,52 @@ describe('buildBoard', () => {
     assert.equal(b.operator.decisions.length, 2);
     const missing = buildBoard({ ticketsDir: join(dir, 'nope'), agents: [...known], decisions, todos, now });
     assert.equal(missing.ticketsRead, 0);
+  });
+});
+
+describe('Next 5', () => {
+  let dir: string;
+  const now = new Date('2026-12-16T12:00:00Z');
+
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'next5-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it('parses a trailing [key], else keys by the lower-cased text', () => {
+    assert.deepEqual(parseNext5Line('Answer the redirect question [#3396]'), { key: '#3396', text: 'Answer the redirect question' });
+    assert.deepEqual(parseNext5Line('Merge Test-Suite 326'), { key: 'merge test-suite 326', text: 'Merge Test-Suite 326' });
+  });
+
+  it('reads frontmatter and shows the first five ranked lines', () => {
+    writeFileSync(join(dir, NEXT5_FILE), '---\nupdated: 2026-12-16T08:00:00Z\nby: tl\n---\nToday:\n- a [1]\n- b [2]\n- c [3]\n- d [4]\n- e [5]\n- f [6]\n');
+    const n = readNext5(dir, now)!;
+    assert.deepEqual(n.items.map((i) => i.key), ['1', '2', '3', '4', '5']);
+    assert.equal(n.by, 'tl');
+    assert.equal(n.updatedAt, '2026-12-16T08:00:00.000Z');
+    assert.equal(n.stale, false);
+  });
+
+  it('back-fills hidden items from further down the list', () => {
+    writeFileSync(join(dir, NEXT5_FILE), '- a [1]\n- b [2]\n- c [3]\n- d [4]\n- e [5]\n- f [6]\n');
+    assert.deepEqual(readNext5(dir, now, new Set(['2']))!.items.map((i) => i.key), ['1', '3', '4', '5', '6']);
+  });
+
+  it('marks a pick older than a day and a bit as stale', () => {
+    writeFileSync(join(dir, NEXT5_FILE), '---\nupdated: 2026-12-15T05:00:00Z\n---\n- a\n');
+    assert.equal(readNext5(dir, now)!.stale, true);
+  });
+
+  it('is null with no file or no items, but empty once everything was hidden', () => {
+    assert.equal(readNext5(dir, now), null);
+    writeFileSync(join(dir, NEXT5_FILE), 'nothing listed\n');
+    assert.equal(readNext5(dir, now), null);
+    writeFileSync(join(dir, NEXT5_FILE), '- a [1]\n');
+    assert.deepEqual(readNext5(dir, now, new Set(['1']))!.items, []);
+  });
+
+  it('is not read as a ticket file', () => {
+    writeFileSync(join(dir, NEXT5_FILE), '## Owed\n- approve it. Who: Colm.\n');
+    const board = buildBoard({ ticketsDir: dir, agents: [], decisions: [], todos: [], now });
+    assert.equal(board.ticketsRead, 0);
+    assert.equal(board.operator.owed.length, 0);
   });
 });

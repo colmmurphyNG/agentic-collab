@@ -32,7 +32,7 @@ import { getAdapter } from './adapters/index.ts';
 import { shutdownAgents, restoreAllAgents } from './network.ts';
 import { markProxyAlive } from './proxy-liveness.ts';
 import { UsageAggregator, renderUsageMarkdown } from './usage-aggregator.ts';
-import { buildBoard } from './board.ts';
+import { buildBoard, NEXT5_DEFER_MS, NEXT5_DEFAULT_LEAD } from './board.ts';
 import { DroneAuditAggregator, renderAuditMarkdown } from './drone-audit.ts';
 import { sessionName } from '../shared/agent-entity.ts';
 import { paneEndsWithShellPrompt } from './cli-failure-patterns.ts';
@@ -3281,13 +3281,49 @@ route('GET', '/api/todos', async (req, res, _match, ctx) => {
 });
 
 // Read-only: who owes what across the ticket files, plus what waits on the operator.
-route('GET', '/api/board', async (_req, res, _match, ctx) => {
-  json(res, 200, buildBoard({
+function currentBoard(ctx: RouteContext) {
+  const now = new Date();
+  return buildBoard({
     ticketsDir: ctx.ticketsDir ?? null,
     agents: ctx.db.listAgents().map((a) => a.name),
     decisions: ctx.db.listDecisions({ status: 'open' }),
     todos: ctx.db.listTodos({ status: 'open' }),
-  }));
+    hiddenNext5: ctx.db.hiddenNext5Keys(now.toISOString()),
+    now,
+  });
+}
+
+route('GET', '/api/board', async (_req, res, _match, ctx) => {
+  json(res, 200, currentBoard(ctx));
+});
+
+// The operator's Drop / Defer on a Next 5 item. Drop hides it for good and tells the agent that wrote
+// the list, which owns removing the item behind it; Defer hides it for a day so the next one moves up.
+route('POST', '/api/board/next5', async (req, res, _match, ctx) => {
+  const body = await readJson<{ key?: unknown; action?: unknown }>(req);
+  if (body.action !== 'drop' && body.action !== 'defer') return json(res, 400, { error: 'action must be drop or defer' });
+  if (typeof body.key !== 'string' || !body.key.trim() || body.key.length > 120) return json(res, 400, { error: 'key is required (max 120 chars)' });
+  const key = body.key.trim().toLowerCase();
+  const next5 = currentBoard(ctx).next5;
+  const item = next5?.items.find((i) => i.key === key);
+  if (!item) return json(res, 404, { error: 'That item is not in the current Next 5' });
+  const hiddenUntil = body.action === 'defer' ? new Date(Date.now() + NEXT5_DEFER_MS).toISOString() : null;
+  ctx.db.recordNext5Action(key, body.action, item.text, hiddenUntil);
+  if (body.action === 'drop') {
+    const lead = next5?.by && ctx.db.getAgent(next5.by) ? next5.by : NEXT5_DEFAULT_LEAD;
+    const topic = 'board-next5';
+    const reply = `NEXT 5 DROPPED by the operator: "${item.text}" [${key}]. Withdraw, close or delete the item behind it (decision, to-do or owed line), or tell the operator why it should stay.`;
+    enqueueAndDeliver(ctx, {
+      agentName: lead,
+      displayMessage: reply,
+      envelope: buildReplyEnvelope('dashboard', topic, reply),
+      topic,
+      sourceAgent: 'dashboard',
+      targetAgent: lead,
+      queueSourceAgent: null,
+    });
+  }
+  json(res, 200, currentBoard(ctx));
 });
 
 route('POST', '/api/todos/:id/done', async (_req, res, match, ctx) => {

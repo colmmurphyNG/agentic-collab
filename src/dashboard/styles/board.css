@@ -116,3 +116,6 @@
   font-size: 12px;
   padding: 8px 0;
 }
+
+.board-actions { margin-left: auto; display: flex; gap: 6px; }
+.next5-item .board-text { font-size: 14px; }

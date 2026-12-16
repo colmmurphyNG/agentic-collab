@@ -742,6 +742,30 @@ describe('API Routes — Auth', () => {
     assert.ok(board.operator.decisions.some((d) => d.question === 'Ship it?'));
   });
 
+  it('POST /api/board/next5 drops and defers, back-filling from the ranked list', async () => {
+    writeFileSync(join(tmpDir, 'tickets', '_next5.md'), '---\nby: tl\n---\n- Answer the redirect question [#3396]\n- Merge Test-Suite 326 [ts-326]\n- Close PR 65 [phx-3946]\n- One\n- Two\n- Six [six]\n');
+    const bad = await apiAuth('POST', '/api/board/next5', { key: '#3396', action: 'archive' }, SECRET);
+    assert.equal(bad.status, 400);
+    const missing = await apiAuth('POST', '/api/board/next5', { key: 'nope', action: 'drop' }, SECRET);
+    assert.equal(missing.status, 404);
+
+    const before = (await apiAuth('GET', '/api/board', undefined, SECRET)).data as { next5: { items: Array<{ key: string }> } };
+    assert.deepEqual(before.next5.items.map((i) => i.key), ['#3396', 'ts-326', 'phx-3946', 'one', 'two']);
+
+    const dropped = await apiAuth('POST', '/api/board/next5', { key: '#3396', action: 'drop' }, SECRET);
+    assert.equal(dropped.status, 200);
+    const afterDrop = dropped.data as { next5: { items: Array<{ key: string }> } };
+    assert.deepEqual(afterDrop.next5.items.map((i) => i.key), ['ts-326', 'phx-3946', 'one', 'two', 'six']);
+    const told = db.listPendingMessages('tl').filter((m) => m.envelope.includes('NEXT 5 DROPPED'));
+    assert.equal(told.length, 1);
+    assert.match(told[0]!.envelope, /Answer the redirect question/);
+
+    const deferred = await apiAuth('POST', '/api/board/next5', { key: 'TS-326', action: 'defer' }, SECRET);
+    assert.equal(deferred.status, 200);
+    assert.deepEqual((deferred.data as { next5: { items: Array<{ key: string }> } }).next5.items.map((i) => i.key), ['phx-3946', 'one', 'two', 'six']);
+    assert.equal(db.listPendingMessages('tl').filter((m) => m.envelope.includes('NEXT 5')).length, 1, 'a defer tells nobody');
+  });
+
   it('GET with the dashboard cookie succeeds', async () => {
     const resp = await fetch(`http://localhost:${port}/api/agents`, {
       headers: { cookie: `conductor_token=${encodeURIComponent(SECRET)}` },
