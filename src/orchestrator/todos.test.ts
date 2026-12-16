@@ -54,6 +54,22 @@ describe('todos (database)', () => {
     assert.equal(db.listTodos({ status: 'open' }).length, openBefore, 'done takes it off the open list');
     assert.equal(db.listTodos({ status: 'done' }).length, doneBefore + 1);
   });
+
+  it('dismisses an open to-do once, lists it as closed, and reopens it', () => {
+    const t = db.createTodo({ agentName: 'x', title: 'went stale' });
+    const dismissed = db.dismissTodo(t.id);
+    assert.equal(dismissed?.status, 'dismissed');
+    assert.ok(dismissed?.doneAt);
+    assert.equal(db.dismissTodo(t.id), undefined, 'not open any more');
+    assert.ok(!db.listTodos({ status: 'open' }).some((x) => x.id === t.id));
+    assert.ok(!db.listTodos({ status: 'done' }).some((x) => x.id === t.id), 'dismissed is not done');
+    assert.ok(db.listTodos({ status: 'dismissed' }).some((x) => x.id === t.id));
+    const closed = db.listTodos({ status: 'closed' });
+    assert.ok(closed.some((x) => x.id === t.id) && closed.some((x) => x.status === 'done'), 'closed holds both');
+    assert.equal(db.reopenTodo(t.id)?.status, 'open');
+    const done = db.markTodoDone(db.createTodo({ agentName: 'x', title: 'really done' }).id)!;
+    assert.equal(db.dismissTodo(done.id), undefined, 'a done one cannot be dismissed');
+  });
 });
 
 describe('todos (routes)', () => {
@@ -179,8 +195,33 @@ describe('todos (routes)', () => {
     assert.equal((await api('POST', `/api/todos/${todo.id}/reopen`)).status, 409);
   });
 
+  it('dismissing closes a to-do without notifying the raising agent', async () => {
+    broadcasts.length = 0;
+    const created = (await api('POST', '/api/decisions', {
+      agentName: 'frontend', topic: 'issue-77', question: 'Check the refund?',
+      options: [{ key: 'a', label: 'Yes' }, { key: 'b', label: 'check the refund in BM', steps: 'BM, order 777' }],
+    })).data as Decision;
+    await api('POST', `/api/decisions/${created.id}/answer`, { choice: 'b' });
+    const todo = (await api('GET', '/api/todos')).data.find((t: { decisionId: number }) => t.decisionId === created.id);
+    const pendingBefore = db.listPendingMessages('frontend').length;
+    assert.equal((await api('POST', '/api/todos/99999/dismiss')).status, 404);
+    const dismissed = await api('POST', `/api/todos/${todo.id}/dismiss`);
+    assert.equal(dismissed.status, 200);
+    assert.equal(dismissed.data.status, 'dismissed');
+    assert.equal(db.listPendingMessages('frontend').length, pendingBefore, 'no message to the agent');
+    assert.ok(!db.listPendingMessages('frontend').some((m) => m.envelope.includes(`TO-DO #${todo.id}`)));
+    assert.equal((await api('POST', `/api/todos/${todo.id}/dismiss`)).status, 409);
+    assert.equal((await api('POST', `/api/todos/${todo.id}/done`)).status, 409, 'a dismissed one cannot then be marked done');
+    assert.ok(broadcasts.map((b) => JSON.parse(b)).some((b) => b.type === 'todos_change'), 'todos_change broadcast on dismiss');
+    const closed = (await api('GET', '/api/todos?status=closed')).data as Array<{ id: number }>;
+    assert.ok(closed.some((t) => t.id === todo.id));
+    assert.equal((await api('POST', `/api/todos/${todo.id}/reopen`)).data.status, 'open');
+  });
+
   it('rejects an invalid status filter', async () => {
     assert.equal((await api('GET', '/api/todos?status=bogus')).status, 400);
     assert.equal((await api('GET', '/api/todos?status=all')).status, 200);
+    assert.equal((await api('GET', '/api/todos?status=dismissed')).status, 200);
+    assert.equal((await api('GET', '/api/todos?status=closed')).status, 200);
   });
 });
