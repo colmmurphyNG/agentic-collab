@@ -411,7 +411,7 @@ import { pushUrlState, restorePendingAgent, setup as setupUrlState } from '/dash
   function closeBoard() {
     boardPanel.style.display = 'none';
     boardPanel.stop();
-    if (otherPanels.every((p) => p.style.display === 'none')) threadPanel.style.display = '';
+    if (otherPanels.every((item) => item.style.display === 'none')) threadPanel.style.display = '';
     boardBtn.style.color = 'var(--text-dim)';
     boardBtn.style.borderColor = 'var(--border)';
   }
