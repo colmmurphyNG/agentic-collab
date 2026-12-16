@@ -324,9 +324,10 @@ export type Update = {
 
 // ── To-dos ──
 // Actions for the operator that came out of a decision: choosing an option that carries steps
-// opens one. He marks it done, and that notifies the agent that raised the decision.
+// opens one. He marks it done, and that notifies the agent that raised the decision. Dismissing
+// closes it without that notice, for a to-do that went stale and was never actually done.
 
-export type TodoStatus = 'open' | 'done';
+export type TodoStatus = 'open' | 'done' | 'dismissed';
 
 export type Todo = {
   id: number;

@@ -349,7 +349,8 @@ export class Database {
     `);
 
     // Actions for the operator that came out of a decision answer. Opening one and marking it
-    // done both notify the raising agent, so nothing is silently dropped on either side.
+    // done both notify the raising agent. Dismissing a stale one closes it with no notice, since
+    // telling the agent it was done would be false.
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS todos (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1062,12 +1063,12 @@ export class Database {
     return row ? mapTodoRow(row) : undefined;
   }
 
-  /** Newest first. Done ones are ordered by when they were marked done. */
-  listTodos(opts: { status?: TodoStatus | 'all' } = {}): Todo[] {
+  /** Newest first. Closed ones (done, dismissed, or 'closed' for both) are ordered by when they were closed. */
+  listTodos(opts: { status?: TodoStatus | 'closed' | 'all' } = {}): Todo[] {
     const status = opts.status ?? 'open';
-    const where = status === 'all' ? '' : ' WHERE status = ?';
-    const params = status === 'all' ? [] : [status];
-    const order = status === 'done' ? 'done_at DESC, id DESC' : 'id DESC';
+    const where = status === 'all' ? '' : status === 'closed' ? " WHERE status IN ('done', 'dismissed')" : ' WHERE status = ?';
+    const params = status === 'all' || status === 'closed' ? [] : [status];
+    const order = status === 'open' || status === 'all' ? 'id DESC' : 'done_at DESC, id DESC';
     return (this.db.prepare(`SELECT * FROM todos${where} ORDER BY ${order} LIMIT 200`).all(...params) as Array<Record<string, unknown>>).map(mapTodoRow);
   }
 
@@ -1079,10 +1080,18 @@ export class Database {
     return result.changes === 0 ? undefined : this.getTodo(id);
   }
 
-  /** Returns undefined if it was not done. */
+  /** Closes a stale to-do without the done notice. Returns undefined if it was not open. */
+  dismissTodo(id: number): Todo | undefined {
+    const result = this.db.prepare(`
+      UPDATE todos SET status = 'dismissed', done_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ? AND status = 'open'
+    `).run(id);
+    return result.changes === 0 ? undefined : this.getTodo(id);
+  }
+
+  /** Returns undefined if it was not done or dismissed. */
   reopenTodo(id: number): Todo | undefined {
     const result = this.db.prepare(`
-      UPDATE todos SET status = 'open', done_at = NULL WHERE id = ? AND status = 'done'
+      UPDATE todos SET status = 'open', done_at = NULL WHERE id = ? AND status IN ('done', 'dismissed')
     `).run(id);
     return result.changes === 0 ? undefined : this.getTodo(id);
   }

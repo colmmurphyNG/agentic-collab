@@ -3276,8 +3276,8 @@ route('POST', '/api/updates/:id/reopen', async (_req, res, match, ctx) => {
 route('GET', '/api/todos', async (req, res, _match, ctx) => {
   const url = new URL(req.url!, `http://${req.headers.host}`);
   const status = url.searchParams.get('status') ?? 'open';
-  if (!['open', 'done', 'all'].includes(status)) return json(res, 400, { error: 'status must be open, done or all' });
-  json(res, 200, ctx.db.listTodos({ status: status as TodoStatus | 'all' }));
+  if (!['open', 'done', 'dismissed', 'closed', 'all'].includes(status)) return json(res, 400, { error: 'status must be open, done, dismissed, closed or all' });
+  json(res, 200, ctx.db.listTodos({ status: status as TodoStatus | 'closed' | 'all' }));
 });
 
 // Read-only: who owes what across the ticket files, plus what waits on the operator.
@@ -3311,6 +3311,18 @@ route('POST', '/api/todos/:id/done', async (_req, res, match, ctx) => {
   });
   broadcastTodosChange(ctx);
   json(res, 200, done);
+});
+
+// Closes a to-do that went stale without telling the agent it was done, since it was not.
+route('POST', '/api/todos/:id/dismiss', async (_req, res, match, ctx) => {
+  const id = updateIdFrom(match);
+  if (id === null) return json(res, 400, { error: 'Invalid to-do ID' });
+  const existing = ctx.db.getTodo(id);
+  if (!existing) return json(res, 404, { error: 'To-do not found' });
+  const dismissed = ctx.db.dismissTodo(id);
+  if (!dismissed) return json(res, 409, { error: 'To-do is not open' });
+  broadcastTodosChange(ctx);
+  json(res, 200, dismissed);
 });
 
 route('POST', '/api/todos/:id/reopen', async (_req, res, match, ctx) => {
