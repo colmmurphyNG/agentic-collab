@@ -254,6 +254,7 @@ const routeCtx: RouteContext = {
   storesDir: STORES_DIR,
   filesDir: FILES_DIR,
   telegramDispatcher,
+  ticketsDir: process.env['TICKETS_DIR'] || null,
 };
 
 const router = createRouter(routeCtx);

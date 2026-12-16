@@ -17,6 +17,7 @@
 <link rel="stylesheet" href="/dashboard/assets/styles/updates.css">
   <link rel="stylesheet" href="/dashboard/assets/styles/todo.css">
 <link rel="stylesheet" href="/dashboard/assets/styles/today.css">
+<link rel="stylesheet" href="/dashboard/assets/styles/board.css">
 <link rel="stylesheet" href="/dashboard/assets/styles/responsive.css">
 </head>
 <body>
@@ -33,6 +34,7 @@
     <a href="/scratch" target="_blank" class="header-btn">Scratch</a>
     <a href="/usage" target="_blank" class="header-btn">Usage</a>
     <button id="todayBtn" class="header-btn" title="Conversations from the last day and a half">Today</button>
+    <button id="boardBtn" class="header-btn" title="Who owes what, from the ticket files, and what waits on you">Board</button>
     <button id="decisionsBtn" class="header-btn" title="Decisions waiting on you">Decisions <span id="decisionsCount" class="decisions-count" style="display:none"></span></button>
     <button id="updatesBtn" class="header-btn" title="Finished work from agents">Updates <span id="updatesCount" class="updates-count" style="display:none"></span></button>
     <button id="todosBtn" class="header-btn" title="Actions for you that came out of a decision">To-do <span id="todosCount" class="todos-count" style="display:none"></span></button>
@@ -83,6 +85,7 @@
   <updates-panel id="updatesPanel" style="display:none" class="thread-panel updates-panel"></updates-panel>
   <todo-panel id="todosPanel" style="display:none" class="thread-panel todos-panel"></todo-panel>
   <today-panel id="todayPanel" style="display:none" class="thread-panel today-panel"></today-panel>
+  <board-panel id="boardPanel" style="display:none" class="thread-panel board-panel"></board-panel>
 </div>
 
 <script type="module">
@@ -99,6 +102,7 @@ import '/dashboard/assets/decisions-panel.ts';
 import '/dashboard/assets/updates-panel.ts';
 import '/dashboard/assets/todo-panel.ts';
 import '/dashboard/assets/today-panel.ts';
+import '/dashboard/assets/board-panel.ts';
 import { loadServerPrefs } from '/dashboard/assets/settings.ts';
 import '/dashboard/assets/settings.ts';
 import { agentAction, openCreateAgentModal, setup as setupLifecycle } from '/dashboard/assets/agent-lifecycle.ts';
@@ -397,6 +401,41 @@ import { pushUrlState, restorePendingAgent, setup as setupUrlState } from '/dash
   }
   document.getElementById('agentList').addEventListener('click', () => {
     if (todayPanel.style.display !== 'none') closeToday();
+  });
+
+  // ── Board toggle ──
+  // Opening the board closes every other panel; any other header button or an agent closes the board.
+  const boardBtn = document.getElementById('boardBtn');
+  const boardPanel = document.getElementById('boardPanel');
+  const otherPanels = [settingsPanel, decisionsPanel, updatesPanel, todosPanel, todayPanel];
+  function closeBoard() {
+    boardPanel.style.display = 'none';
+    boardPanel.stop();
+    if (otherPanels.every((p) => p.style.display === 'none')) threadPanel.style.display = '';
+    boardBtn.style.color = 'var(--text-dim)';
+    boardBtn.style.borderColor = 'var(--border)';
+  }
+  function openBoard() {
+    if (settingsPanel.style.display !== 'none') closeSettings();
+    if (decisionsPanel.style.display !== 'none') closeDecisions();
+    if (updatesPanel.style.display !== 'none') closeUpdates();
+    if (todosPanel.style.display !== 'none') closeTodos();
+    if (todayPanel.style.display !== 'none') closeToday();
+    boardPanel.style.display = 'flex';
+    threadPanel.style.display = 'none';
+    boardBtn.style.color = 'var(--accent)';
+    boardBtn.style.borderColor = 'var(--accent)';
+    boardPanel.render();
+  }
+  boardBtn.addEventListener('click', () => {
+    if (boardPanel.style.display !== 'none') closeBoard(); else openBoard();
+  });
+  boardPanel.addEventListener('close-board', closeBoard);
+  for (const btn of [settingsBtn, decisionsBtn, updatesBtn, todosBtn, todayBtn]) {
+    btn.addEventListener('click', () => { if (boardPanel.style.display !== 'none') closeBoard(); });
+  }
+  document.getElementById('agentList').addEventListener('click', () => {
+    if (boardPanel.style.display !== 'none') closeBoard();
   });
   // Resume the thread in the same composer a normal send uses: select the agent, set the topic it
   // will carry, and focus it. Nothing is sent here.

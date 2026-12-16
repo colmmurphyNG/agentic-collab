@@ -32,6 +32,7 @@ import { getAdapter } from './adapters/index.ts';
 import { shutdownAgents, restoreAllAgents } from './network.ts';
 import { markProxyAlive } from './proxy-liveness.ts';
 import { UsageAggregator, renderUsageMarkdown } from './usage-aggregator.ts';
+import { buildBoard } from './board.ts';
 import { DroneAuditAggregator, renderAuditMarkdown } from './drone-audit.ts';
 import { sessionName } from '../shared/agent-entity.ts';
 import { paneEndsWithShellPrompt } from './cli-failure-patterns.ts';
@@ -78,6 +79,8 @@ export type RouteContext = {
   storesDir: string;
   filesDir: string;
   telegramDispatcher: TelegramDispatcher;
+  /** Ticket state files read by /api/board; unset leaves the board without owed items. */
+  ticketsDir?: string | null;
 };
 
 /**
@@ -3275,6 +3278,16 @@ route('GET', '/api/todos', async (req, res, _match, ctx) => {
   const status = url.searchParams.get('status') ?? 'open';
   if (!['open', 'done', 'all'].includes(status)) return json(res, 400, { error: 'status must be open, done or all' });
   json(res, 200, ctx.db.listTodos({ status: status as TodoStatus | 'all' }));
+});
+
+// Read-only: who owes what across the ticket files, plus what waits on the operator.
+route('GET', '/api/board', async (_req, res, _match, ctx) => {
+  json(res, 200, buildBoard({
+    ticketsDir: ctx.ticketsDir ?? null,
+    agents: ctx.db.listAgents().map((a) => a.name),
+    decisions: ctx.db.listDecisions({ status: 'open' }),
+    todos: ctx.db.listTodos({ status: 'open' }),
+  }));
 });
 
 route('POST', '/api/todos/:id/done', async (_req, res, match, ctx) => {
