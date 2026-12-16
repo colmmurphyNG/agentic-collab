@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ago, renderOwed, renderBoard } from './board-html.ts';
+import { ago, renderOwed, renderBoard, renderNext5 } from './board-html.ts';
 
 const item = (over = {}) => ({ ticket: 'phx-1', text: 'fix it. Who: qa.', owners: ['qa'], due: null, overdue: false, touchedDays: 3, ...over });
 
@@ -64,5 +64,29 @@ describe('board-html', () => {
 
   it('shows a loading state before the first fetch', () => {
     assert.match(renderBoard(null), /Loading/);
+  });
+});
+
+describe('renderNext5', () => {
+  const next5 = { items: [{ key: '#3396', text: 'Answer <the> redirect' }], updatedAt: '2026-12-16T08:00:00.000Z', by: 'tl', stale: false };
+
+  it('renders nothing without a pick, and leaves Waiting on you open', () => {
+    assert.equal(renderNext5(null), '');
+    assert.match(renderBoard({ ...board, next5: null }), /data-key="operator" open/);
+  });
+
+  it('puts Next 5 first with Drop and Defer, and collapses Waiting on you', () => {
+    const html = renderBoard({ ...board, next5 });
+    assert.ok(html.indexOf('data-key="next5"') < html.indexOf('data-key="operator"'));
+    assert.match(html, /data-action="next5-drop" data-key="#3396"/);
+    assert.match(html, /data-action="next5-defer" data-key="#3396"/);
+    assert.match(html, /Answer &lt;the&gt; redirect/);
+    assert.doesNotMatch(html, /data-key="operator" open/);
+  });
+
+  it('flags a stale pick and says when everything was handled', () => {
+    const html = renderNext5({ ...next5, items: [], stale: true });
+    assert.match(html, /not updated today/);
+    assert.match(html, /Nothing left/);
   });
 });

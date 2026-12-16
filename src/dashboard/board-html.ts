@@ -48,6 +48,32 @@ function renderTodo(t) {
   </div>`;
 }
 
+function renderNext5Item(item, i) {
+  const key = escAttr(item.key);
+  return `<div class="board-item next5-item">
+    <div class="board-text"><span class="board-ticket">${i + 1}.</span> ${escAttr(item.text)}</div>
+    <div class="board-meta">
+      <span class="board-agent">${key}</span>
+      <span class="board-actions">
+        <button class="board-btn" data-action="next5-defer" data-key="${key}" title="Hide until tomorrow; the next item moves up">Defer</button>
+        <button class="board-btn" data-action="next5-drop" data-key="${key}" title="Remove for good and ask the lead to close the item behind it">Drop</button>
+      </span>
+    </div>
+  </div>`;
+}
+
+/** Today's pick by the lead, with Drop / Defer on each item. Empty string when there is no pick. */
+export function renderNext5(next5) {
+  if (!next5) return '';
+  const who = next5.by ? ` by ${escAttr(next5.by)}` : '';
+  const when = escAttr(String(next5.updatedAt || '').slice(0, 16).replace('T', ' '));
+  const stale = next5.stale ? ' <span class="board-due overdue">not updated today</span>' : '';
+  const body = next5.items.length
+    ? next5.items.map(renderNext5Item).join('')
+    : '<div class="board-empty">Nothing left in today\'s pick.</div>';
+  return section('next5', `Next 5 <span class="board-summary">picked${who}, ${when} UTC</span>${stale}`, '', body, true);
+}
+
 function section(key, title, count, body, open) {
   return `<details class="board-section" data-key="${escAttr(key)}"${open ? ' open' : ''}>
     <summary>${title}${count === '' ? '' : ` <span class="board-count">${count}</span>`}</summary>
@@ -59,14 +85,15 @@ export function renderBoard(board) {
   if (!board) return '<div class="board-empty">Loading...</div>';
   const op = board.operator || { owed: [], decisions: [], todos: [] };
   const waiting = op.decisions.length + op.todos.length + op.owed.length;
-  let html = section(
+  let html = renderNext5(board.next5);
+  html += section(
     'operator',
     'Waiting on you',
     waiting,
     (op.decisions.length ? '<h3 class="board-sub">Decisions</h3>' + op.decisions.map(renderDecision).join('') : '')
       + (op.todos.length ? '<h3 class="board-sub">To-dos</h3>' + op.todos.map(renderTodo).join('') : '')
       + (op.owed.length ? '<h3 class="board-sub">Owed in ticket files</h3>' + op.owed.map(renderOwed).join('') : ''),
-    true,
+    !board.next5,
   );
   for (const col of board.columns || []) {
     const overdue = col.owed.filter((i) => i.overdue).length;

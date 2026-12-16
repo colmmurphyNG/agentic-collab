@@ -42,8 +42,26 @@ export interface BoardColumn {
   waitingOnOperator: number;
 }
 
+/** The lead's daily pick of what most needs the operator, from `_next5.md` in the tickets dir. */
+export interface Next5Item {
+  /** The trailing `[key]` on the line (e.g. `#3396`, `phx-4424`), else the lower-cased text. */
+  key: string;
+  text: string;
+}
+
+export interface Next5 {
+  /** At most NEXT5_MAX, after hiding dropped and deferred items; later lines in the file fill the gaps. */
+  items: Next5Item[];
+  /** From the file's `updated:` frontmatter, else its modified time. */
+  updatedAt: string;
+  by: string | null;
+  /** Older than NEXT5_STALE_HOURS, so it may no longer be today's pick. */
+  stale: boolean;
+}
+
 export interface Board {
   generatedAt: string;
+  next5: Next5 | null;
   ticketsDir: string | null;
   ticketsRead: number;
   operator: { owed: OwedItem[]; decisions: BoardDecision[]; todos: BoardTodo[] };
@@ -52,6 +70,14 @@ export interface Board {
 }
 
 const DAY_MS = 86_400_000;
+export const NEXT5_FILE = '_next5.md';
+export const NEXT5_MAX = 5;
+/** How many ranked lines are read from the file, so drops and defers can be back-filled. */
+export const NEXT5_POOL = 10;
+export const NEXT5_STALE_HOURS = 30;
+export const NEXT5_DEFER_MS = 24 * 3_600_000;
+/** Told about a Drop when the file's `by:` names no known agent. */
+export const NEXT5_DEFAULT_LEAD = 'tl';
 const OPERATOR_ALIASES = new Set(['colm', 'operator', 'you']);
 const EMPTY_LINE = /^-?\s*\(?\s*(none|nothing owed|nothing)\b/i;
 
@@ -111,7 +137,7 @@ export function owedLines(markdown: string): string[] {
 export function readOwed(ticketsDir: string, known: Set<string>, now: Date): { items: OwedItem[]; read: number } {
   let files: string[];
   try {
-    files = readdirSync(ticketsDir).filter((f) => f.endsWith('.md') && !f.startsWith('.'));
+    files = readdirSync(ticketsDir).filter((f) => f.endsWith('.md') && !f.startsWith('.') && !f.startsWith('_'));
   } catch {
     return { items: [], read: 0 };
   }
@@ -139,6 +165,50 @@ export function readOwed(ticketsDir: string, known: Set<string>, now: Date): { i
   return { items, read };
 }
 
+export function parseNext5Line(raw: string): Next5Item {
+  const m = /^(.*?)\s*\[([^\[\]]+)\]\s*$/.exec(raw);
+  const text = (m ? m[1]! : raw).trim();
+  return { key: (m ? m[2]! : text).trim().toLowerCase().slice(0, 120), text };
+}
+
+/**
+ * Reads the Next 5 file: optional frontmatter (`updated:`, `by:`), then ranked `- ` lines. Shows the
+ * first NEXT5_MAX whose key is not in `hidden`. Returns null when the file is missing or lists nothing,
+ * so the Board falls back to the full list.
+ */
+export function readNext5(ticketsDir: string, now: Date, hidden: Set<string> = new Set()): Next5 | null {
+  const path = join(ticketsDir, NEXT5_FILE);
+  let text: string;
+  let mtime: number;
+  try {
+    text = readFileSync(path, 'utf8');
+    mtime = statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+  let body = text;
+  let updated: string | null = null;
+  let by: string | null = null;
+  const fm = /^---\n([\s\S]*?)\n---\n?/.exec(text);
+  if (fm) {
+    body = text.slice(fm[0].length);
+    for (const line of fm[1]!.split('\n')) {
+      const m = /^(\w+):\s*(.+?)\s*$/.exec(line);
+      if (m?.[1] === 'updated' && !Number.isNaN(Date.parse(m[2]!))) updated = new Date(Date.parse(m[2]!)).toISOString();
+      if (m?.[1] === 'by') by = m[2]!;
+    }
+  }
+  const items = body.split('\n')
+    .filter((l) => /^\s*[-*]\s+\S/.test(l))
+    .slice(0, NEXT5_POOL)
+    .map((l) => parseNext5Line(l.replace(/^\s*[-*]\s+/, '')))
+    .filter((i) => i.text && !hidden.has(i.key))
+    .slice(0, NEXT5_MAX);
+  if (items.length === 0 && hidden.size === 0) return null;
+  const updatedAt = updated ?? new Date(mtime).toISOString();
+  return { items, updatedAt, by, stale: now.getTime() - Date.parse(updatedAt) > NEXT5_STALE_HOURS * 3_600_000 };
+}
+
 function ageDays(iso: string, now: Date): number {
   const t = Date.parse(iso);
   return Number.isNaN(t) ? 0 : Math.max(0, Math.floor((now.getTime() - t) / DAY_MS));
@@ -155,6 +225,8 @@ export function buildBoard(input: {
   agents: string[];
   decisions: Array<{ id: number; agentName: string; topic: string; question: string; createdAt: string; blocking: boolean }>;
   todos: Array<{ id: number; agentName: string; title: string; createdAt: string }>;
+  /** Next 5 keys the operator dropped or deferred. */
+  hiddenNext5?: Set<string>;
   now?: Date;
 }): Board {
   const now = input.now ?? new Date();
@@ -182,6 +254,7 @@ export function buildBoard(input: {
 
   return {
     generatedAt: now.toISOString(),
+    next5: input.ticketsDir ? readNext5(input.ticketsDir, now, input.hiddenNext5) : null,
     ticketsDir: input.ticketsDir,
     ticketsRead: read,
     operator: {

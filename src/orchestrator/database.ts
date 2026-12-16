@@ -365,6 +365,18 @@ export class Database {
       )
     `);
 
+    // The operator's Drop / Defer clicks on the Board's Next 5, keyed by the item's [key] in _next5.md.
+    // A drop hides the item for good; a defer hides it until hidden_until.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS board_next5_actions (
+        item_key TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        text TEXT NOT NULL,
+        hidden_until TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      )
+    `);
+
     // Create jobs table (JJ — recurring cron-scheduled prompts; fire-and-continue, no manual completion)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS jobs (
@@ -1086,6 +1098,23 @@ export class Database {
       UPDATE todos SET status = 'dismissed', done_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ? AND status = 'open'
     `).run(id);
     return result.changes === 0 ? undefined : this.getTodo(id);
+  }
+
+  /** Records a Drop or Defer on a Next 5 item; a later click on the same key replaces it. */
+  recordNext5Action(key: string, action: 'drop' | 'defer', text: string, hiddenUntil: string | null): void {
+    this.db.prepare(`
+      INSERT INTO board_next5_actions (item_key, action, text, hidden_until) VALUES (?, ?, ?, ?)
+      ON CONFLICT(item_key) DO UPDATE SET action = excluded.action, text = excluded.text,
+        hidden_until = excluded.hidden_until, created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    `).run(key, action, text, hiddenUntil);
+  }
+
+  /** Keys the Board should not show at `nowIso`: every drop, and defers not yet expired. */
+  hiddenNext5Keys(nowIso: string): Set<string> {
+    const rows = this.db.prepare(`
+      SELECT item_key FROM board_next5_actions WHERE action = 'drop' OR (action = 'defer' AND hidden_until > ?)
+    `).all(nowIso) as Array<{ item_key: string }>;
+    return new Set(rows.map((r) => r.item_key));
   }
 
   /** Returns undefined if it was not done or dismissed. */

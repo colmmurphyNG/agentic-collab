@@ -24,6 +24,8 @@ export class BoardPanel extends HTMLElement {
       if (!el) return;
       if (el.dataset.action === 'close') this.dispatchEvent(new CustomEvent('close-board', { bubbles: true }));
       else if (el.dataset.action === 'refresh') this._load();
+      else if (el.dataset.action === 'next5-drop') this._act(el, 'drop');
+      else if (el.dataset.action === 'next5-defer') this._act(el, 'defer');
     });
   }
 
@@ -54,6 +56,28 @@ export class BoardPanel extends HTMLElement {
     this.querySelectorAll('details.board-section').forEach((d) => {
       if (openState.has(d.dataset.key)) d.open = openState.get(d.dataset.key);
     });
+  }
+
+  async _act(el, action) {
+    el.disabled = true;
+    try {
+      const res = await fetch('/api/board/next5', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: el.dataset.key, action }),
+      });
+      if (res.ok) {
+        this._board = await res.json();
+        this._paint();
+        showToast(action === 'drop' ? 'Dropped; the lead was asked to close it' : 'Deferred until tomorrow');
+      } else {
+        el.disabled = false;
+        showToast(`Could not ${action} it: ${res.status}`);
+      }
+    } catch (err) {
+      el.disabled = false;
+      showToast(`Could not ${action} it: ${err.message}`);
+    }
   }
 
   async _load() {
