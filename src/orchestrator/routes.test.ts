@@ -675,7 +675,10 @@ describe('API Routes — Auth', () => {
       usagePoller: { getUsageData: () => ({}), pollNow: async () => {} } as any,
       voiceEnabled: false,
       accountStore: new AccountStore({ accountsDir: join(tmpDir, 'accounts'), agentHomesDir: join(tmpDir, 'agent-homes'), skipAutoRegister: true }),
+      ticketsDir: join(tmpDir, 'tickets'),
     };
+    mkdirSync(join(tmpDir, 'tickets'));
+    writeFileSync(join(tmpDir, 'tickets', 'phx-1.md'), '## Owed\n- approve the export. Who: Colm.\n');
 
     const router = createRouter(ctx);
     server = createServer(async (req, res) => {
@@ -713,7 +716,7 @@ describe('API Routes — Auth', () => {
   }
 
   it('GET without token returns 401', async () => {
-    for (const path of ['/api/agents', '/api/decisions', '/api/todos', '/api/queue', '/api/personas']) {
+    for (const path of ['/api/agents', '/api/decisions', '/api/todos', '/api/board', '/api/queue', '/api/personas']) {
       const { status } = await apiAuth('GET', path);
       assert.equal(status, 401, path);
     }
@@ -727,6 +730,16 @@ describe('API Routes — Auth', () => {
   it('GET with correct token succeeds', async () => {
     const { status } = await apiAuth('GET', '/api/agents', undefined, SECRET);
     assert.equal(status, 200);
+  });
+
+  it('GET /api/board reads the tickets directory and open decisions', async () => {
+    db.createDecision({ agentName: 'tl', topic: 'board', question: 'Ship it?', options: [{ key: 'a', label: 'Yes' }], recommended: 'a', blocking: false });
+    const { status, data } = await apiAuth('GET', '/api/board', undefined, SECRET);
+    assert.equal(status, 200);
+    const board = data as { ticketsRead: number; operator: { owed: Array<{ text: string }>; decisions: Array<{ question: string }> } };
+    assert.equal(board.ticketsRead, 1);
+    assert.deepEqual(board.operator.owed.map((i) => i.text), ['approve the export. Who: Colm.']);
+    assert.ok(board.operator.decisions.some((d) => d.question === 'Ship it?'));
   });
 
   it('GET with the dashboard cookie succeeds', async () => {
