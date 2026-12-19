@@ -26,6 +26,7 @@ import { resolveEffectiveConfig } from './engine-config-resolver.ts';
 import { cliFailurePatterns, shellPromptPatterns } from './cli-failure-patterns.ts';
 import { parseContextTokens, parseContextWindow } from '../shared/context-window.ts';
 import { findSessionTranscript } from './session-transcript.ts';
+import { findPaneApiErrors, stepApiErrorIncident, type ApiErrorIncident, type PaneApiErrors } from './api-error-watch.ts';
 
 type CompiledDetection = {
   json: string;
@@ -191,6 +192,9 @@ export class HealthMonitor {
   private readonly lastAutoRecycleAt = new Map<string, number>();
   /** Last skip reason logged per agent, so an over-limit agent logs once per reason, not every poll. */
   private readonly recycleSkipReason = new Map<string, string>();
+  /** Open API-error incident per agent, and the pane reading it came from (for polls that skip the capture). */
+  private readonly apiErrorIncident = new Map<string, ApiErrorIncident>();
+  private readonly apiErrorLastSeen = new Map<string, PaneApiErrors>();
   /**
    * Context-percentage threshold that triggers an auto-recycle. Above this,
    * the agent is destroyed + respawned with a fresh SESSION_ID, with the
@@ -589,6 +593,8 @@ export class HealthMonitor {
         // Pane unchanged and no detection patterns — definitively idle
         this.handleIdleTransitions(agent, true);
         this.checkIdleSuspendTimeout(agent.name);
+        // An error left on an unchanged screen still has to age into an alert.
+        this.checkApiErrors(agent, this.apiErrorLastSeen.get(agent.name) ?? null);
         return;
       }
     }
@@ -604,6 +610,7 @@ export class HealthMonitor {
 
     this.recordContextPercent(agent, paneOutput);
     this.evaluateIndicators(resolved, paneOutput);
+    this.checkApiErrors(agent, findPaneApiErrors(paneOutput));
 
     const isIdle = this.checkScreenDiff(resolved, paneOutput);
     this.handleIdleTransitions(agent, isIdle);
@@ -968,6 +975,58 @@ export class HealthMonitor {
     console.log(`[health] told ${lead} that ${agent.name} is back from recycle`);
     this.db.logEvent(agent.name, 'recycle_lead_notified', undefined, { lead });
     this.onSystemMessageQueued(lead);
+  }
+
+  /**
+   * Alert once per incident when an agent is stuck on API errors, and recycle it
+   * when the error is a content-filter refusal: the refused content is in the
+   * conversation, so only a fresh session clears it.
+   */
+  checkApiErrors(agent: AgentRecord, seen: PaneApiErrors | null, now: number = Date.now()): void {
+    if (seen) this.apiErrorLastSeen.set(agent.name, seen);
+    else this.apiErrorLastSeen.delete(agent.name);
+    const { next, action } = stepApiErrorIncident(this.apiErrorIncident.get(agent.name), seen, now);
+    if (next) this.apiErrorIncident.set(agent.name, next);
+    else this.apiErrorIncident.delete(agent.name);
+    if (action === 'none' || !seen) return;
+
+    let recycle = false;
+    let outcome = 'It needs a recycle or a look.';
+    if (action === 'alert_and_recycle') {
+      const last = this.lastAutoRecycleAt.get(agent.name);
+      if (last !== undefined && now - last < HealthMonitor.AUTO_RECYCLE_COOLDOWN_MS) {
+        outcome = 'It was recycled less than 30 minutes ago and the refusal came back, so it was NOT recycled again. It needs a look.';
+      } else {
+        recycle = true;
+        outcome = 'Recycling it now so it starts a fresh conversation. Re-send anything it was working on.';
+      }
+    }
+    const since = new Date(next!.firstSeen).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const text =
+      `[system] ${agent.name} is stuck on an API error since ${since}: "${seen.signature}". ` +
+      `Requests it receives fail without an answer. ${outcome}`;
+    this.emitSystemMessage(agent.name, text.replace(/^\[system\] /, ''));
+    const lead = this.recycleLead(agent);
+    if (lead && this.db.getAgent(lead)) {
+      const dashMsg = this.db.addDashboardMessage(lead, 'to_agent', text, {
+        topic: 'api-error',
+        sourceAgent: 'system',
+        targetAgent: lead,
+      });
+      const msg = this.db.enqueueMessage({ sourceAgent: null, targetAgent: lead, envelope: text });
+      this.db.linkDashboardMessageToQueue(dashMsg.id, msg.id);
+      this.onDashboardMessage(dashMsg);
+      this.onQueueUpdate(msg);
+      this.onSystemMessageQueued(lead);
+    }
+    console.log(`[health] ${agent.name}: stuck on API error (${seen.signature}); ${recycle ? 'recycling' : 'alerted'}`);
+    this.db.logEvent(agent.name, 'api_error_stuck', undefined, { signature: seen.signature, kind: seen.kind, recycle, lead });
+    if (recycle) {
+      // The incident stays open: until the new session replaces the pane, polls
+      // still see the old error and must not count it as the refusal coming back.
+      this.lastAutoRecycleAt.set(agent.name, now);
+      void this.runAutoRecycle(agent.name);
+    }
   }
 
   /**
