@@ -47,6 +47,20 @@ import { parseManifestHours } from './manifest.ts';
 import type { MessageDispatcher } from './message-dispatcher.ts';
 import type { UsagePoller } from './usage-poller.ts';
 
+/**
+ * Per-agent message cap for GET /api/dashboard/threads. With no cap the route
+ * loads every message ever stored, which exceeds the container's memory limit.
+ */
+export const THREADS_DEFAULT_LIMIT = 200;
+export const THREADS_MAX_LIMIT = 2000;
+
+/** Parses the `limit` query param: default when absent, clamped to 1..max, null when not a whole number. */
+export function parseThreadsLimit(raw: string | null): number | null {
+  if (raw === null) return THREADS_DEFAULT_LIMIT;
+  if (!/^\d{1,9}$/.test(raw.trim())) return null;
+  return Math.min(THREADS_MAX_LIMIT, Math.max(1, parseInt(raw, 10)));
+}
+
 /** Validates agent and persona names: 1-63 chars, alphanumeric start, [a-zA-Z0-9_-]. */
 const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 
@@ -876,7 +890,9 @@ route('POST', '/api/dashboard/reply', async (req, res, _match, ctx) => {
 route('GET', '/api/dashboard/threads', async (req, res, _match, ctx) => {
   const url = new URL(req.url!, `http://${req.headers.host}`);
   const agent = url.searchParams.get('agent') ?? undefined;
-  const threads = ctx.db.getDashboardThreads(agent);
+  const limit = parseThreadsLimit(url.searchParams.get('limit'));
+  if (limit === null) return json(res, 400, { error: 'limit must be a whole number' });
+  const threads = ctx.db.getDashboardThreads(agent, limit);
   json(res, 200, threads);
 });
 
