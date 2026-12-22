@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, realpathSync
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Database } from './database.ts';
-import { createRouter, scratchIndexerState, routeTelegramMessage, pruneJunkFiles, isJunkFile, isPublicRead, type RouteContext } from './routes.ts';
+import { createRouter, scratchIndexerState, routeTelegramMessage, pruneJunkFiles, isJunkFile, isPublicRead, parseThreadsLimit, THREADS_DEFAULT_LIMIT, THREADS_MAX_LIMIT, type RouteContext } from './routes.ts';
 import { recordTelegramInbound, listTelegramRoutes, _resetTelegramRoutes } from './telegram-routing.ts';
 import type { TelegramDispatcher } from './telegram.ts';
 import { WebSocketServer } from '../shared/websocket-server.ts';
@@ -363,6 +363,34 @@ describe('API Routes', () => {
     const threads = data as Record<string, Array<Record<string, unknown>>>;
     assert.ok(threads['api-agent-1']);
     assert.ok(threads['api-agent-1']!.length >= 2);
+  });
+
+  it('GET /api/dashboard/threads caps each agent at the default limit', async () => {
+    for (let i = 0; i < THREADS_DEFAULT_LIMIT + 5; i++) {
+      db.addDashboardMessage('cap-route-agent', 'from_agent', `msg ${i}`);
+    }
+    const { status, data } = await api('GET', '/api/dashboard/threads?agent=cap-route-agent');
+    assert.equal(status, 200);
+    const thread = (data as Record<string, Array<Record<string, unknown>>>)['cap-route-agent']!;
+    assert.equal(thread.length, THREADS_DEFAULT_LIMIT);
+    assert.equal(thread[thread.length - 1]!.message, `msg ${THREADS_DEFAULT_LIMIT + 4}`);
+  });
+
+  it('GET /api/dashboard/threads honours ?limit= and rejects a non-number', async () => {
+    const { status, data } = await api('GET', '/api/dashboard/threads?agent=cap-route-agent&limit=3');
+    assert.equal(status, 200);
+    assert.equal((data as Record<string, unknown[]>)['cap-route-agent']!.length, 3);
+    const bad = await api('GET', '/api/dashboard/threads?limit=all');
+    assert.equal(bad.status, 400);
+  });
+
+  it('parseThreadsLimit defaults, clamps and rejects', () => {
+    assert.equal(parseThreadsLimit(null), THREADS_DEFAULT_LIMIT);
+    assert.equal(parseThreadsLimit('0'), 1);
+    assert.equal(parseThreadsLimit('50'), 50);
+    assert.equal(parseThreadsLimit('999999'), THREADS_MAX_LIMIT);
+    assert.equal(parseThreadsLimit('-1'), null);
+    assert.equal(parseThreadsLimit('ten'), null);
   });
 
   it('GET /api/dashboard/threads?agent= filters by agent', async () => {
