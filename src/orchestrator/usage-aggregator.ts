@@ -99,6 +99,11 @@ export function readTokenUsage(usage: Record<string, unknown>): TokenUsage {
   };
 }
 
+export type ModelCallCount = { agent: string; date: string; model: string; provider: string | null; calls: number };
+
+/** Days of per-model call counts shown on the usage page. */
+const MODEL_CALL_DAYS = 7;
+
 export type DayBucket = {
   date: string;             // YYYY-MM-DD
   inputTokens: number;
@@ -155,6 +160,8 @@ export type UsageAggregate = {
   highlights?: UsageHighlights;
   /** Non-Anthropic models reached through a router; their tokens carry no cost here. */
   routedModels?: { model: string; tokens: number }[];
+  /** Calls per agent, day, model and provider (main transcripts only). Absent on aggregates built before this existed. */
+  modelCalls?: ModelCallCount[];
   /** How the routed models' cost was found. Absent on aggregates built before this existed. */
   routedSpend?: RoutedSpendSummary;
 };
@@ -343,6 +350,8 @@ export class UsageAggregator {
     const agentMap = new Map<string, AgentBucket>();
     // Per-session rows
     const sessionMap = new Map<string, SessionRow>();
+    // Per-(agent, date, model, provider) call counts
+    const modelCallMap = new Map<string, ModelCallCount>();
 
     let slugs: string[];
     try {
@@ -376,6 +385,7 @@ export class UsageAggregator {
         let sessionCacheRead = 0;
         let sessionCost = 0;
         let sessionHasEventsInWindow = false;
+        const sessionModelCalls = new Map<string, Omit<ModelCallCount, 'agent'>>();
 
         for (const line of content.split('\n')) {
           if (!line.trim()) continue;
@@ -412,6 +422,14 @@ export class UsageAggregator {
             const key = `${responseId}|${(ev['requestId'] as string) ?? ''}`;
             if (seenResponses.has(key)) continue;
             seenResponses.add(key);
+          }
+
+          if (model && !model.startsWith('<')) {
+            const provider = typeof msg?.['provider'] === 'string' ? (msg['provider'] as string) : null;
+            const key = `${ts.slice(0, 10)}|${model}|${provider ?? ''}`;
+            const c = sessionModelCalls.get(key) ?? { date: ts.slice(0, 10), model, provider, calls: 0 };
+            c.calls += 1;
+            sessionModelCalls.set(key, c);
           }
 
           const tokens = readTokenUsage(usage);
@@ -467,6 +485,13 @@ export class UsageAggregator {
           cacheReadTokens: sessionCacheRead,
           costUsd: sessionCost,
         });
+
+        for (const c of sessionModelCalls.values()) {
+          const key = `${agent}|${c.date}|${c.model}|${c.provider ?? ''}`;
+          const row = modelCallMap.get(key) ?? { agent, ...c, calls: 0 };
+          row.calls += c.calls;
+          modelCallMap.set(key, row);
+        }
 
         // Agent bucket
         let agentBucket = agentMap.get(agent);
@@ -585,6 +610,8 @@ export class UsageAggregator {
         .map(([model, tokens]) => ({ model, tokens }))
         .sort((a, b) => b.tokens - a.tokens),
       routedSpend,
+      modelCalls: [...modelCallMap.values()].sort((a, b) =>
+        b.date.localeCompare(a.date) || a.agent.localeCompare(b.agent) || b.calls - a.calls),
       refreshedAt: new Date().toISOString(),
       windowDays: this.windowDays,
       totals,
@@ -780,6 +807,8 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   }
   lines.push('');
 
+  lines.push(...renderModelCalls(agg.modelCalls));
+
   // Daily breakdown
   lines.push('## By day');
   lines.push('');
@@ -813,4 +842,31 @@ export function renderUsageMarkdown(agg: UsageAggregate): string {
   }
 
   return lines.join('\n');
+}
+
+/**
+ * One row per day, agent and model, newest day first, with the providers that
+ * served it. Shows which model each agent actually ran on, so a change is visible.
+ */
+export function renderModelCalls(rows: ModelCallCount[] | undefined, days: number = MODEL_CALL_DAYS): string[] {
+  if (!rows || rows.length === 0) return [];
+  const dates = [...new Set(rows.map((r) => r.date))].sort().reverse().slice(0, days);
+  const grouped = new Map<string, { date: string; agent: string; model: string; calls: number; providers: Map<string, number> }>();
+  for (const r of rows) {
+    if (!dates.includes(r.date)) continue;
+    const key = `${r.date}|${r.agent}|${r.model}`;
+    const g = grouped.get(key) ?? { date: r.date, agent: r.agent, model: r.model, calls: 0, providers: new Map<string, number>() };
+    g.calls += r.calls;
+    if (r.provider) g.providers.set(r.provider, (g.providers.get(r.provider) ?? 0) + r.calls);
+    grouped.set(key, g);
+  }
+  const out = [`## Models by agent, last ${dates.length} days`, '', '| Date | Agent | Model | Calls | Served by |', '|------|-------|-------|------:|-----------|'];
+  const sorted = [...grouped.values()].sort((a, b) =>
+    b.date.localeCompare(a.date) || a.agent.localeCompare(b.agent) || b.calls - a.calls);
+  for (const g of sorted) {
+    const servedBy = [...g.providers.entries()].sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p} ${n}`).join(', ') || '—';
+    out.push(`| ${g.date} | ${g.agent} | ${g.model} | ${g.calls} | ${servedBy} |`);
+  }
+  out.push('');
+  return out;
 }

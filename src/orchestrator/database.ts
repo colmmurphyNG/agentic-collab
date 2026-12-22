@@ -632,6 +632,15 @@ export class Database {
     return rows.map(mapEventRow);
   }
 
+  /** Newest event of any of these types for the agent, however far back. */
+  getLastEvent(agentName: string, events: string[]): EventRecord | null {
+    if (events.length === 0) return null;
+    const row = this.db.prepare(
+      `SELECT * FROM events WHERE agent_name = ? AND event IN (${events.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 1`
+    ).get(agentName, ...events) as Record<string, unknown> | undefined;
+    return row ? mapEventRow(row) : null;
+  }
+
   // ── Dashboard Messages ──
 
   addDashboardMessage(agent: string, direction: MessageDirection, message: string, opts?: { topic?: string; sourceAgent?: string; targetAgent?: string; fileIds?: string[] }): DashboardMessage {
