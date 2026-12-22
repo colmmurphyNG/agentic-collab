@@ -624,3 +624,50 @@ describe('renderUsageMarkdown', () => {
     assert.match(md, /Enterprise/i, 'should mention Enterprise reality');
   });
 });
+
+describe('per-model call counts', () => {
+  let tmpDir: string;
+  beforeEach(() => { tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'usage-models-'))); });
+  afterEach(() => { rmSync(tmpDir, { recursive: true, force: true }); });
+
+  it('counts each response once per agent, day, model and provider, skipping synthetic entries', async () => {
+    const slugDir = join(tmpDir, '-Users-testuser-lead');
+    mkdirSync(slugDir);
+    const ts = nowIso(0);
+    const usage = { input_tokens: 10, output_tokens: 5 };
+    const call = (id: string, model: string, provider?: string) => ({
+      type: 'assistant', timestamp: ts, requestId: `req_${id}`,
+      message: { id, model, usage, ...(provider ? { provider } : {}) },
+    });
+    writeFileSync(join(slugDir, 's1.jsonl'), makeFixtureJsonl([
+      { type: 'agent-name', agentName: 'tl-ent' },
+      call('m1', 'deepseek/x-1214', 'Cohere'),
+      call('m1', 'deepseek/x-1214', 'Cohere'),
+      call('m2', 'deepseek/x-1214', 'Doubleword'),
+      call('m3', 'deepseek/x-1214', 'Cohere'),
+      call('m4', '<synthetic>'),
+      call('m5', 'claude-opus-5-5'),
+    ]));
+    const agg = await new UsageAggregator({ jsonlDir: tmpDir, windowDays: 7, prices: builtInOnly, spend: noSpend }).aggregate();
+    const day = ts.slice(0, 10);
+    assert.deepEqual(agg.modelCalls, [
+      { agent: 'tl-ent', date: day, model: 'deepseek/x-1214', provider: 'Cohere', calls: 2 },
+      { agent: 'tl-ent', date: day, model: 'deepseek/x-1214', provider: 'Doubleword', calls: 1 },
+      { agent: 'tl-ent', date: day, model: 'claude-opus-5-5', provider: null, calls: 1 },
+    ]);
+    const md = renderUsageMarkdown(agg);
+    assert.match(md, /## Models by agent, last 1 days/);
+    assert.match(md, new RegExp(`\\| ${day} \\| tl-ent \\| deepseek/x-1214 \\| 3 \\| Cohere 2, Doubleword 1 \\|`));
+    assert.match(md, new RegExp(`\\| ${day} \\| tl-ent \\| claude-opus-5-5 \\| 1 \\| — \\|`));
+  });
+
+  it('shows only the newest days and leaves the section out when there is nothing', async () => {
+    const { renderModelCalls } = await import('./usage-aggregator.ts');
+    assert.deepEqual(renderModelCalls(undefined), []);
+    const rows = ['2026-12-01', '2026-12-02', '2026-12-03'].map((date) => ({ agent: 'a', date, model: 'm', provider: null, calls: 1 }));
+    const out = renderModelCalls(rows, 2).join('\n');
+    assert.match(out, /2026-12-03/);
+    assert.match(out, /2026-12-02/);
+    assert.doesNotMatch(out, /2026-12-01/);
+  });
+});

@@ -55,3 +55,31 @@ export function findSessionTranscript(
   }
   return 'absent';
 }
+
+/**
+ * Path of the transcript for this session id, or null when it is not on disk
+ * or cannot be looked for (no projects dir, a non-UUID id).
+ */
+export function locateSessionTranscript(
+  sessionId: string | null | undefined,
+  projectsDir: string | undefined = process.env['CLAUDE_PROJECTS_DIR'],
+): string | null {
+  if (!projectsDir || !sessionId || !UUID_RE.test(sessionId)) return null;
+  const filename = `${sessionId}.jsonl`;
+  let projectDirs: string[];
+  try {
+    projectDirs = readdirSync(projectsDir, { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .map(e => e.name);
+  } catch {
+    return null;
+  }
+  for (const dir of projectDirs) {
+    try {
+      if (readdirSync(join(projectsDir, dir)).includes(filename)) return join(projectsDir, dir, filename);
+    } catch {
+      // Skip unreadable project dirs; another may still hold the transcript.
+    }
+  }
+  return null;
+}

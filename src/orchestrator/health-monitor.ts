@@ -27,6 +27,7 @@ import { cliFailurePatterns, shellPromptPatterns } from './cli-failure-patterns.
 import { parseContextTokens, parseContextWindow } from '../shared/context-window.ts';
 import { findSessionTranscript } from './session-transcript.ts';
 import { findPaneApiErrors, stepApiErrorIncident, type ApiErrorIncident, type PaneApiErrors } from './api-error-watch.ts';
+import { stepModelDrift, TranscriptTail, type DriftState } from './model-drift.ts';
 
 type CompiledDetection = {
   json: string;
@@ -59,6 +60,8 @@ export type HealthMonitorOptions = {
   allowsAutoSuspend?: (agent: AgentRecord) => boolean;
   /** Who to tell when an agent is back from auto-recycle; defaults to the persona's `lead:` (else tl). */
   recycleLead?: (agent: AgentRecord) => string | null;
+  /** Root of the Claude transcript tree; defaults to CLAUDE_PROJECTS_DIR. Unset turns the model-change check off. */
+  projectsDir?: string;
 };
 
 const DEFAULT_POLL_MS = 30_000;
@@ -195,6 +198,9 @@ export class HealthMonitor {
   /** Open API-error incident per agent, and the pane reading it came from (for polls that skip the capture). */
   private readonly apiErrorIncident = new Map<string, ApiErrorIncident>();
   private readonly apiErrorLastSeen = new Map<string, PaneApiErrors>();
+  /** Which model last answered each agent, and the reader over its current transcript. */
+  private readonly modelDrift = new Map<string, DriftState>();
+  private readonly modelTail: TranscriptTail;
   /**
    * Context-percentage threshold that triggers an auto-recycle. Above this,
    * the agent is destroyed + respawned with a fresh SESSION_ID, with the
@@ -316,6 +322,7 @@ export class HealthMonitor {
     this.suspendAgentFn = opts.suspendAgentFn ?? ((ctx, name) => suspendAgent(ctx, name));
     this.allowsAutoSuspend = opts.allowsAutoSuspend ?? ((a) => personaAllowsAutoSuspend(a.name, a.persona));
     this.recycleLead = opts.recycleLead ?? ((a) => personaRecycleLead(a.name, a.persona));
+    this.modelTail = new TranscriptTail(opts.projectsDir ?? process.env['CLAUDE_PROJECTS_DIR']);
   }
 
   /**
@@ -611,6 +618,7 @@ export class HealthMonitor {
     this.recordContextPercent(agent, paneOutput);
     this.evaluateIndicators(resolved, paneOutput);
     this.checkApiErrors(agent, findPaneApiErrors(paneOutput));
+    this.checkModelDrift(agent);
 
     const isIdle = this.checkScreenDiff(resolved, paneOutput);
     this.handleIdleTransitions(agent, isIdle);
@@ -1026,6 +1034,56 @@ export class HealthMonitor {
       // still see the old error and must not count it as the refusal coming back.
       this.lastAutoRecycleAt.set(agent.name, now);
       void this.runAutoRecycle(agent.name);
+    }
+  }
+
+  /**
+   * Tell the agent's thread and its lead when the model answering it changes.
+   * The last model seen is kept in the event log so a change made while the
+   * orchestrator was down is still caught on the next read.
+   */
+  checkModelDrift(agent: AgentRecord, now: number = Date.now()): void {
+    if (agent.engine !== 'claude' || !agent.currentSessionId) return;
+    const calls = this.modelTail.read(agent.name, agent.currentSessionId);
+    if (!calls || calls.length === 0) return;
+
+    let state = this.modelDrift.get(agent.name);
+    if (!state) {
+      const last = this.db.getLastEvent(agent.name, ['model_baseline', 'model_changed']);
+      const model = last?.meta ? (JSON.parse(last.meta) as { model?: string; to?: string }) : null;
+      const known = model?.to ?? model?.model;
+      if (known) state = { model: known, provider: null, lastAlertAt: null };
+    }
+    const hadState = state !== undefined;
+    const { state: next, changes } = stepModelDrift(state, calls, now);
+    if (!next) return;
+    this.modelDrift.set(agent.name, next);
+    if (!hadState) {
+      this.db.logEvent(agent.name, 'model_baseline', undefined, { model: calls[0]!.model, provider: calls[0]!.provider });
+    }
+
+    for (const c of changes) {
+      this.db.logEvent(agent.name, 'model_changed', undefined, { from: c.from, to: c.to, provider: c.provider, at: c.at, alerted: c.alert });
+      console.log(`[health] ${agent.name}: model changed ${c.from} -> ${c.to}${c.alert ? '' : ' (inside quiet period, not announced)'}`);
+      if (!c.alert) continue;
+      const servedBy = c.provider ? `, served by ${c.provider}` : '';
+      const text =
+        `[system] ${agent.name}'s model changed from ${c.from} to ${c.to} (first answer at ${c.at || 'unknown time'}${servedBy}). ` +
+        'If nobody changed its model or route on purpose, check them.';
+      this.emitSystemMessage(agent.name, text.replace(/^\[system\] /, ''));
+      const lead = this.recycleLead(agent);
+      if (lead && this.db.getAgent(lead)) {
+        const dashMsg = this.db.addDashboardMessage(lead, 'to_agent', text, {
+          topic: 'model-change',
+          sourceAgent: 'system',
+          targetAgent: lead,
+        });
+        const msg = this.db.enqueueMessage({ sourceAgent: null, targetAgent: lead, envelope: text });
+        this.db.linkDashboardMessageToQueue(dashMsg.id, msg.id);
+        this.onDashboardMessage(dashMsg);
+        this.onQueueUpdate(msg);
+        this.onSystemMessageQueued(lead);
+      }
     }
   }
 
