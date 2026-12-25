@@ -1100,6 +1100,13 @@ export class HealthMonitor {
       this.db.logEvent(agentName, 'recycle_lead_notice_skipped', undefined, { since });
       return;
     }
+    // A stuck agent also sends nothing, and the lead already has the stuck alert.
+    // "It is back, re-send the brief" would contradict that alert.
+    const stuck = this.db.getLastEvent(agentName, ['api_error_stuck']);
+    if (stuck && stuck.createdAt >= since) {
+      this.db.logEvent(agentName, 'recycle_lead_notice_skipped', undefined, { since, reason: 'api_error_stuck' });
+      return;
+    }
     const agent = this.db.getAgent(agentName);
     if (agent) this.notifyLeadOfRecycle(agent);
   }
