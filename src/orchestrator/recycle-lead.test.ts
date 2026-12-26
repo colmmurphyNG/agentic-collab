@@ -98,7 +98,7 @@ describe('HealthMonitor.settleRecycleNotice', () => {
   before(() => {
     tmp = mkdtempSync(join(tmpdir(), 'recycle-settle-db-'));
     db = new Database(join(tmp, 'test.db'));
-    for (const name of ['lead-s', 'quiet-one', 'chatty-one', 'sys-only', 'pre-talker', 'idle-wired', 'never-recycled']) {
+    for (const name of ['lead-s', 'quiet-one', 'chatty-one', 'sys-only', 'pre-talker', 'idle-wired', 'never-recycled', 'stuck-one', 'stuck-before']) {
       db.createAgent({ name, engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
     }
   });
@@ -155,6 +155,27 @@ describe('HealthMonitor.settleRecycleNotice', () => {
     db.addDashboardMessage('sys-only', 'from_agent', 'Delivery failed', { topic: 'system' });
     m.settleRecycleNotice('sys-only');
     assert.equal(noticesFor('sys-only').length, 1);
+  });
+
+  it('stays silent when the agent got stuck on an API error after coming back', () => {
+    const queued: string[] = [];
+    const m = monitor(queued);
+    markRecycled(m, 'stuck-one');
+    db.logEvent('stuck-one', 'api_error_stuck', undefined, { kind: 'content_filter' });
+    m.settleRecycleNotice('stuck-one');
+    assert.equal(noticesFor('stuck-one').length, 0);
+    assert.deepEqual(queued, []);
+    assert.match(events('stuck-one', 'recycle_lead_notice_skipped')[0]!.meta!, /api_error_stuck/);
+  });
+
+  it('still tells the lead when the API error was before the recycle', () => {
+    const queued: string[] = [];
+    const m = monitor(queued);
+    db.logEvent('stuck-before', 'api_error_stuck', undefined, { kind: 'content_filter' });
+    db.rawDb.prepare("UPDATE events SET created_at = ? WHERE agent_name = 'stuck-before'").run('2020-01-01T00:00:00Z');
+    markRecycled(m, 'stuck-before');
+    m.settleRecycleNotice('stuck-before');
+    assert.equal(noticesFor('stuck-before').length, 1);
   });
 
   it('ignores messages the agent sent before the recycle', () => {
