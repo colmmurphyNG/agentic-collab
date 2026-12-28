@@ -2232,6 +2232,12 @@ route('DELETE', '/api/files/:id', async (_req, res, match, ctx) => {
 
 // ── Destinations (Telegram, etc.) ──
 
+/** Telegram lets only one reader poll a bot, so two destinations with the same token would block each other. */
+function destinationWithToken(ctx: RouteContext, botToken: unknown, exceptName: string): string | undefined {
+  return ctx.db.listDestinations()
+    .find((d) => d.type === 'telegram' && d.name !== exceptName && d.config['botToken'] === botToken)?.name;
+}
+
 route('POST', '/api/destinations', async (req, res, _match, ctx) => {
   const body = await readJson<{
     name?: string;
@@ -2259,6 +2265,10 @@ route('POST', '/api/destinations', async (req, res, _match, ctx) => {
 
   if (ctx.db.getDestination(name)) {
     return json(res, 409, { error: `Destination "${name}" already exists` });
+  }
+  const sameBot = type === 'telegram' ? destinationWithToken(ctx, config.botToken, name) : undefined;
+  if (sameBot) {
+    return json(res, 409, { error: `Destination "${sameBot}" already uses this bot` });
   }
 
   const record = ctx.db.createDestination({ name, type, config });
@@ -2296,6 +2306,10 @@ route('PATCH', '/api/destinations/:name', async (req, res, match, ctx) => {
     if (!config['botToken'] || !config['chatId']) {
       return json(res, 400, { error: 'telegram config requires botToken and chatId' });
     }
+    const sameBot = destinationWithToken(ctx, config['botToken'], name);
+    if (sameBot) {
+      return json(res, 409, { error: `Destination "${sameBot}" already uses this bot` });
+    }
   }
 
   const updates: { config?: Record<string, unknown>; enabled?: boolean } = {};
@@ -2308,7 +2322,7 @@ route('PATCH', '/api/destinations/:name', async (req, res, match, ctx) => {
   // If telegram polling state may have changed (config affects bot token / default agent;
   // enabled flag flips polling on/off), restart polling cleanly.
   if (updated.type === 'telegram') {
-    ctx.telegramDispatcher.stopPolling();
+    ctx.telegramDispatcher.stopPolling(name);
     if (updated.enabled) {
       startTelegramPolling(ctx, updated);
     }
@@ -2325,7 +2339,7 @@ route('DELETE', '/api/destinations/:name', async (_req, res, match, ctx) => {
 
   // Stop polling if telegram
   if (existing.type === 'telegram') {
-    ctx.telegramDispatcher.stopPolling();
+    ctx.telegramDispatcher.stopPolling(name);
   }
 
   const deleted = ctx.db.deleteDestination(name);
@@ -3680,6 +3694,13 @@ route('DELETE', '/api/telegram/routes/:agent', async (req, res, match, ctx) => {
 
 // ── Notify ──
 
+/** An agent's notifications go to its own chat when it has one, otherwise to the oldest chat, which is the main one. */
+function notifyDestinations(enabled: DestinationRecord[], agent: string | undefined): DestinationRecord[] {
+  const telegram = enabled.filter((d) => d.type === 'telegram');
+  const own = agent ? telegram.filter((d) => d.config['defaultAgent'] === agent) : [];
+  return own.length > 0 ? own : telegram.slice(0, 1);
+}
+
 route('POST', '/api/notify', async (req, res, _match, ctx) => {
   const body = await readJson<{ agent?: string; message?: string; priority?: string; afterReply?: boolean }>(req);
   const agent = body.agent;
@@ -3697,9 +3718,14 @@ route('POST', '/api/notify', async (req, res, _match, ctx) => {
   // an upstream user action to a downstream Telegram drop. See brain backlog H1.
   const notifyId = randomUUID();
 
-  const destinations = ctx.db.listDestinations().filter(d => d.enabled);
-  const telegramDestCount = destinations.filter(d => d.type === 'telegram').length;
-  console.log(`[notify] notify_id=${notifyId} agent=${agent ?? '<none>'} priority=${priority} destinations=${destinations.length} telegram_destinations=${telegramDestCount} bytes=${message.length}`);
+  const enabled = ctx.db.listDestinations().filter(d => d.enabled);
+  const alreadyForwarded = forwardedRoute !== null && enabled.some((d) =>
+    d.type === 'telegram' && d.name === forwardedRoute.destName && String(d.config['chatId']) === String(forwardedRoute.chatId));
+  if (alreadyForwarded) {
+    console.log(`[notify] notify_id=${notifyId} skipped dest=${forwardedRoute.destName} reason=already_forwarded_by_reply`);
+  }
+  const destinations = alreadyForwarded ? [] : notifyDestinations(enabled, agent);
+  console.log(`[notify] notify_id=${notifyId} agent=${agent ?? '<none>'} priority=${priority} destinations=${destinations.map((d) => d.name).join(',') || '<none>'} bytes=${message.length}`);
 
   let sent = 0;
   let attempted = 0;
@@ -3707,17 +3733,11 @@ route('POST', '/api/notify', async (req, res, _match, ctx) => {
   for (const dest of destinations) {
     const text = agent ? `[${agent}] ${message}` : message;
     try {
-      if (dest.type === 'telegram') {
-        const botToken = dest.config['botToken'] as string;
-        const chatId = dest.config['chatId'] as string;
-        if (forwardedRoute && forwardedRoute.destName === dest.name && String(forwardedRoute.chatId) === String(chatId)) {
-          console.log(`[notify] notify_id=${notifyId} skipped dest=${dest.name} reason=already_forwarded_by_reply`);
-          continue;
-        }
-        attempted++;
-        const ok = await ctx.telegramDispatcher.send(botToken, chatId, text, notifyId);
-        if (ok) sent++;
-      }
+      const botToken = dest.config['botToken'] as string;
+      const chatId = dest.config['chatId'] as string;
+      attempted++;
+      const ok = await ctx.telegramDispatcher.send(botToken, chatId, text, notifyId);
+      if (ok) sent++;
     } catch (err) {
       // best-effort per destination; surface the failure for diagnosis instead
       // of swallowing silently the way the pre-H1 path did.
@@ -4124,7 +4144,7 @@ function makeLifecycleCtx(ctx: RouteContext): LifecycleContext {
 export function startTelegramPolling(ctx: RouteContext, dest: DestinationRecord): void {
   const botToken = dest.config['botToken'] as string;
 
-  ctx.telegramDispatcher.startPolling(botToken, (incomingChatId: string, text: string) => {
+  ctx.telegramDispatcher.startPolling(dest.name, botToken, (incomingChatId: string, text: string) => {
     routeTelegramMessage(ctx, dest, incomingChatId, text);
   }, (incomingChatId, caption, file) => routeTelegramFile(ctx, dest, incomingChatId, caption, file));
 }

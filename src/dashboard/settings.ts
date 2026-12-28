@@ -522,7 +522,7 @@ export class SettingsPanel extends HTMLElement {
       const updated = dest.updatedAt ? new Date(dest.updatedAt).toLocaleDateString() : '';
       html += '<div class="config-card">';
       html += '<div class="config-header">';
-      html += `<span class="config-name">${esc(dest.name)} <span style="font-size:11px;color:var(--text-dim)">(${esc(dest.type)})</span></span>`;
+      html += `<span class="config-name">${esc(dest.name)} <span style="font-size:11px;color:var(--text-dim)">(${esc(dest.type)}${dest.config?.defaultAgent ? ', untagged messages go to ' + esc(dest.config.defaultAgent) : ''})</span></span>`;
       html += '<span class="config-actions">';
       html += `<span style="font-size:11px;color:var(--text-dim)">${dest.enabled ? 'enabled' : 'disabled'}${updated ? ' · ' + esc(updated) : ''}</span>`;
       html += `<button class="config-action-btn" data-dest-test="${esc(dest.name)}">Test</button>`;
@@ -535,7 +535,10 @@ export class SettingsPanel extends HTMLElement {
       html += '<div class="config-header"><span class="config-name">New Telegram Destination</span></div>';
       html += '<div class="config-field"><label>Name</label><input type="text" id="destNameInput" class="config-name-input" placeholder="e.g. my-telegram" /></div>';
       html += '<div class="config-field"><label>Bot Token</label><input type="text" id="destTokenInput" class="config-name-input" placeholder="123456:ABC-DEF..." style="flex:1" /></div>';
-      html += '<div class="config-field"><label>Chat ID</label><input type="text" id="destChatInput" class="config-name-input" placeholder="-1001234567890" /></div>';
+      html += '<div class="config-field"><label>Chat ID</label><input type="text" id="destChatInput" class="config-name-input" placeholder="-1001234567890" value="' + esc(String(destinations.find((d) => d.type === 'telegram')?.config?.chatId ?? '')) + '" /></div>';
+      const agentOptions = (state.agents || []).map((a) => `<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('');
+      html += `<div class="config-field"><label>Default agent</label><select id="destAgentSelect" class="config-name-input"><option value="">None (dashboard only)</option>${agentOptions}</select></div>`;
+      html += '<p class="settings-hint" style="margin:4px 0 0">Messages without an @name go to the default agent, and its notifications come to this chat. Agents without a chat of their own notify the first chat in the list. Your chat ID is the same for every bot you write to privately.</p>';
       html += '<p class="settings-hint" style="margin:4px 0 0">Get a bot token from <code>@BotFather</code> on Telegram. Send a message to the bot, then use the Telegram API to find your chat ID.</p>';
       html += '<div class="config-edit-actions"><button class="settings-btn settings-btn-save" id="destSaveBtn">Add</button><button class="settings-btn settings-btn-cancel" id="destCancelBtn">Cancel</button></div>';
       html += '</div>';
@@ -650,19 +653,21 @@ export class SettingsPanel extends HTMLElement {
       const name = nameEl?.value?.trim();
       const botToken = tokenEl?.value?.trim();
       const chatId = chatEl?.value?.trim();
+      const defaultAgent = this.querySelector('#destAgentSelect')?.value;
       if (!name || !botToken || !chatId) {
-        showToast('All fields are required', 'error');
+        showToast('Name, bot token and chat ID are required', 'error');
         return;
       }
       try {
         const res = await fetch('/api/destinations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders() },
-          body: JSON.stringify({ name, type: 'telegram', config: { botToken, chatId }, enabled: true }),
+          body: JSON.stringify({ name, type: 'telegram', config: { botToken, chatId, ...(defaultAgent ? { defaultAgent } : {}) }, enabled: true }),
         });
         if (res.ok) {
           const dest = await res.json();
-          state.destinations = [...(state.destinations || []), dest];
+          // The live update may have added it already.
+          state.destinations = [...(state.destinations || []).filter(d => d.name !== dest.name), dest];
           this._addingDest = false;
           showToast('Telegram destination added', 'success');
           this.render();

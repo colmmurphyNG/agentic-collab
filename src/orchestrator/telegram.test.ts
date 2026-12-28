@@ -42,7 +42,7 @@ describe('TelegramDispatcher — inbound photos', () => {
     const seen: string[] = [];
     const dispatcher = new TelegramDispatcher();
     await new Promise<void>((resolve) => {
-      dispatcher.startPolling('fake:token', (_c, text) => { seen.push(text); resolve(); },
+      dispatcher.startPolling('main', 'fake:token', (_c, text) => { seen.push(text); resolve(); },
         async (_c, caption, file: TelegramFile | null) => {
           await new Promise((r) => setTimeout(r, 5));
           seen.push(`${file?.fileId}|${caption.trim()}`);
@@ -61,5 +61,60 @@ describe('TelegramDispatcher — inbound photos', () => {
 
     globalThis.fetch = (async () => new Response('', { status: 404 })) as unknown as typeof fetch;
     await assert.rejects(dispatcher.downloadFile('fake:token', 'f'), (err: Error) => !err.message.includes('fake:token'));
+  });
+});
+
+describe('TelegramDispatcher — several bots', () => {
+  afterEach(() => { globalThis.fetch = realFetch; });
+
+  it('polls each bot on its own, and stops or restarts one without the others', async () => {
+    const waiting = new Map<string, (r: Response) => void>();
+    globalThis.fetch = (async (url: string, init: { signal: AbortSignal }) => {
+      const bot = /bot([^/]+)/.exec(url)![1]!;
+      return new Promise<Response>((resolve, reject) => {
+        waiting.set(bot, resolve);
+        init.signal.addEventListener('abort', () => {
+          if (waiting.get(bot) === resolve) waiting.delete(bot);
+          reject(new Error('aborted'));
+        });
+      });
+    }) as unknown as typeof fetch;
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+    const deliver = async (bot: string, text: string) => {
+      waiting.get(bot)!(new Response(JSON.stringify({ ok: true, result: [{ update_id: 1, message: { message_id: 1, chat, text } }] })));
+      await tick();
+    };
+
+    const seen: string[] = [];
+    const dispatcher = new TelegramDispatcher();
+    dispatcher.startPolling('main', 'one', (_c, text) => { seen.push(`main:${text}`); });
+    dispatcher.startPolling('dev', 'two', (_c, text) => { seen.push(`dev:${text}`); });
+    await tick();
+    await deliver('one', 'a');
+    await deliver('two', 'b');
+    assert.deepEqual(seen, ['main:a', 'dev:b']);
+
+    dispatcher.startPolling('dev', 'three', (_c, text) => { seen.push(`dev:${text}`); });
+    await tick();
+    assert.deepEqual([...waiting.keys()].sort(), ['one', 'three'], 'a changed token replaces only its own loop');
+
+    dispatcher.stopPolling('dev');
+    await tick();
+    assert.deepEqual([...waiting.keys()], ['one']);
+    await deliver('one', 'c');
+    assert.equal(seen.at(-1), 'main:c');
+
+    dispatcher.stopPolling();
+    await tick();
+    assert.equal(waiting.size, 0);
+  });
+
+  it('does not make one bot wait for another in the same chat', async () => {
+    globalThis.fetch = (async () => new Response('{}')) as unknown as typeof fetch;
+    const dispatcher = new TelegramDispatcher();
+    const start = Date.now();
+    await dispatcher.send('rate-one', '777', 'x');
+    await dispatcher.send('rate-two', '777', 'x');
+    assert.ok(Date.now() - start < 900);
   });
 });

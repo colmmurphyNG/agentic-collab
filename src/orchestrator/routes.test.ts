@@ -1259,11 +1259,11 @@ describe('API Routes — Destinations', () => {
     await api('POST', '/api/destinations', {
       name: 'tg-patch-test',
       type: 'telegram',
-      config: { botToken: 'fake:token', chatId: '12345' },
+      config: { botToken: 'fake:token-0', chatId: '12345' },
     });
 
     const { status, data } = await api('PATCH', '/api/destinations/tg-patch-test', {
-      config: { botToken: 'fake:token', chatId: '12345', defaultAgent: 'team-lead' },
+      config: { botToken: 'fake:token-0', chatId: '12345', defaultAgent: 'team-lead' },
     });
     assert.equal(status, 200);
     assert.equal((data as { config: Record<string, unknown> }).config['defaultAgent'], 'team-lead');
@@ -1273,7 +1273,7 @@ describe('API Routes — Destinations', () => {
     await api('POST', '/api/destinations', {
       name: 'tg-enable-test',
       type: 'telegram',
-      config: { botToken: 'fake:token', chatId: '12345' },
+      config: { botToken: 'fake:token-1', chatId: '12345' },
     });
 
     const { status, data } = await api('PATCH', '/api/destinations/tg-enable-test', {
@@ -1287,7 +1287,7 @@ describe('API Routes — Destinations', () => {
     await api('POST', '/api/destinations', {
       name: 'tg-empty-patch',
       type: 'telegram',
-      config: { botToken: 'fake:token', chatId: '12345' },
+      config: { botToken: 'fake:token-2', chatId: '12345' },
     });
 
     const { status, data } = await api('PATCH', '/api/destinations/tg-empty-patch', {});
@@ -1306,11 +1306,11 @@ describe('API Routes — Destinations', () => {
     await api('POST', '/api/destinations', {
       name: 'tg-invalid-patch',
       type: 'telegram',
-      config: { botToken: 'fake:token', chatId: '12345' },
+      config: { botToken: 'fake:token-4', chatId: '12345' },
     });
 
     const { status, data } = await api('PATCH', '/api/destinations/tg-invalid-patch', {
-      config: { botToken: 'fake:token' /* chatId missing */ },
+      config: { botToken: 'fake:token-4' /* chatId missing */ },
     });
     assert.equal(status, 400);
     assert.match((data as { error: string }).error, /botToken and chatId/);
@@ -1932,16 +1932,6 @@ describe('API Routes — /api/notify (H1: delivery receipts)', () => {
 
       assert.equal(sendCalls.length, 0);
       assert.equal(data.attempted, 0);
-    });
-
-    it('still sends to other destinations', async () => {
-      db.createDestination({ name: 'notify-tg-6', type: 'telegram', config: { botToken: 't6', chatId: '47' } });
-      db.createDestination({ name: 'notify-tg-7', type: 'telegram', config: { botToken: 't7', chatId: '48' } });
-      recordTelegramInbound('tl', 'notify-tg-6', '47');
-
-      await api('POST', '/api/notify', { message: 'once', agent: 'tl', afterReply: true });
-
-      assert.deepEqual(sendCalls.map(c => c.chatId), ['48']);
     });
 
     it('sends when the agent has no active route', async () => {

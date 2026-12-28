@@ -6,7 +6,7 @@
 
 const TELEGRAM_API = 'https://api.telegram.org';
 
-/** Rate limiter: max 1 message per second per chatId. */
+/** Rate limiter: max 1 message per second per bot and chat. A person's private chats with different bots share one chatId. */
 const lastSendTimestamps = new Map<string, number>();
 
 /** Bots cannot download anything larger than this from Telegram. */
@@ -50,13 +50,12 @@ export function telegramFileOf(m: RawTelegramMessage): TelegramFile | null | und
 }
 
 export class TelegramDispatcher {
-  private pollingAbort: AbortController | null = null;
-  private pollingPromise: Promise<void> | null = null;
-  private lastUpdateId = 0;
+  /** One polling loop per destination, by destination name. */
+  private readonly polls = new Map<string, AbortController>();
 
   /**
    * Send a message to a Telegram chat via Bot API.
-   * Respects rate limit of 1 message/second per chatId.
+   * Respects rate limit of 1 message/second per bot and chat.
    *
    * `notifyId` is an optional correlation id (typically a UUID generated at the
    * /api/notify entry point) used to thread logs across attempt / outcome so
@@ -66,16 +65,16 @@ export class TelegramDispatcher {
   async send(botToken: string, chatId: string, text: string, notifyId?: string): Promise<boolean> {
     const idTag = notifyId ? `notify_id=${notifyId} ` : '';
 
-    // Rate limit: 1 msg/sec per chatId.
+    const rateKey = `${botToken}|${chatId}`;
     const now = Date.now();
-    const lastSent = lastSendTimestamps.get(chatId) ?? 0;
+    const lastSent = lastSendTimestamps.get(rateKey) ?? 0;
     const elapsed = now - lastSent;
     if (elapsed < 1000) {
       const waitMs = 1000 - elapsed;
       if (notifyId) console.log(`[telegram] ${idTag}rate_limit_wait ms=${waitMs} chat_id=${chatId}`);
       await new Promise<void>((r) => setTimeout(r, waitMs));
     }
-    lastSendTimestamps.set(chatId, Date.now());
+    lastSendTimestamps.set(rateKey, Date.now());
 
     if (notifyId) console.log(`[telegram] ${idTag}attempt chat_id=${chatId} bytes=${text.length}`);
 
@@ -106,36 +105,37 @@ export class TelegramDispatcher {
   }
 
   /**
-   * Start long polling for inbound messages.
+   * Start long polling for inbound messages of one destination. Restarts it when it is
+   * already polling; other destinations are not affected.
    * Calls onMessage for each text message received, and onFile for each photo, file
    * or unsupported kind of media (file is null for the latter).
    * Retries on error after 5s delay.
    */
   startPolling(
+    destName: string,
     botToken: string,
     onMessage: (chatId: string, text: string) => void,
     onFile?: (chatId: string, caption: string, file: TelegramFile | null) => Promise<void>,
   ): void {
-    if (this.pollingAbort) {
-      this.stopPolling();
-    }
-    this.pollingAbort = new AbortController();
-    this.lastUpdateId = 0;
+    this.stopPolling(destName);
+    const abort = new AbortController();
+    this.polls.set(destName, abort);
+    const signal = abort.signal;
+    let lastUpdateId = 0;
 
     // Only one photo of an album carries the caption; the others need its @agent names too.
     let album = { id: '', caption: '' };
 
     const poll = async (): Promise<void> => {
-      const signal = this.pollingAbort!.signal;
       while (!signal.aborted) {
         try {
-          const url = `${TELEGRAM_API}/bot${botToken}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=30`;
+          const url = `${TELEGRAM_API}/bot${botToken}/getUpdates?offset=${lastUpdateId + 1}&timeout=30`;
           const resp = await fetch(url, {
             signal: AbortSignal.any([signal, AbortSignal.timeout(35_000)]),
           });
           if (!resp.ok) {
             const body = await resp.text().catch(() => '');
-            console.error(`[telegram] getUpdates failed (${resp.status}): ${body}`);
+            console.error(`[telegram] getUpdates failed dest=${destName} (${resp.status}): ${body}`);
             if (!signal.aborted) await delay(5000, signal);
             continue;
           }
@@ -145,7 +145,7 @@ export class TelegramDispatcher {
             continue;
           }
           for (const update of data.result) {
-            this.lastUpdateId = Math.max(this.lastUpdateId, update.update_id);
+            lastUpdateId = Math.max(lastUpdateId, update.update_id);
             if (update.message?.text) {
               const chatId = String(update.message.chat.id);
               onMessage(chatId, update.message.text);
@@ -165,14 +165,14 @@ export class TelegramDispatcher {
           }
         } catch (err) {
           if (signal.aborted) return;
-          console.error(`[telegram] Poll error: ${(err as Error).message}`);
+          console.error(`[telegram] Poll error dest=${destName}: ${(err as Error).message}`);
           await delay(5000, signal).catch(() => {});
         }
       }
     };
 
-    this.pollingPromise = poll();
-    console.log('[telegram] Long polling started');
+    void poll();
+    console.log(`[telegram] Long polling started: ${destName}`);
   }
 
   /** Download a file someone sent to the bot. Errors never contain the URL, which holds the token. */
@@ -188,13 +188,14 @@ export class TelegramDispatcher {
     return Buffer.from(await resp.arrayBuffer());
   }
 
-  /** Stop polling gracefully. */
-  stopPolling(): void {
-    if (this.pollingAbort) {
-      this.pollingAbort.abort();
-      this.pollingAbort = null;
-      this.pollingPromise = null;
-      console.log('[telegram] Long polling stopped');
+  /** Stop polling for one destination, or for all of them when no name is given. */
+  stopPolling(destName?: string): void {
+    for (const name of destName === undefined ? [...this.polls.keys()] : [destName]) {
+      const abort = this.polls.get(name);
+      if (!abort) continue;
+      abort.abort();
+      this.polls.delete(name);
+      console.log(`[telegram] Long polling stopped: ${name}`);
     }
   }
 }
