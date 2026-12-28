@@ -31,10 +31,14 @@ export function wasProxyAlive(proxyId: string): boolean {
 /** Test-only: drop all recorded liveness. */
 export function resetProxyLiveness(): void {
   aliveSinceStartup.clear();
+  staleAtLastCheck.clear();
 }
 
 /** Seconds without a heartbeat before a proxy record is considered stale. */
 export const STALE_PROXY_SECONDS = 45;
+
+/** Proxies found stale by the previous check, with the heartbeat they had then. */
+const staleAtLastCheck = new Map<string, string>();
 
 interface ReaperDb {
   listStaleProxies(thresholdSeconds: number): { proxyId: string; lastHeartbeat: string }[];
@@ -48,6 +52,11 @@ interface ReaperDb {
  * Drop stale proxy records, and fail their agents only when we have actually
  * heard from that proxy since startup.
  *
+ * A proxy is dropped only when two checks in a row find it stale with no heartbeat
+ * between them. When the host wakes from sleep every heartbeat is old, and this check
+ * can run before the proxy has had a chance to send one. The time between checks must
+ * therefore be longer than the proxy's heartbeat interval.
+ *
  * Returns the proxies removed and the agents failed, so a caller can log or
  * assert on what happened.
  */
@@ -60,7 +69,13 @@ export function reapStaleProxies(db: ReaperDb, thresholdSeconds = STALE_PROXY_SE
   const failed: string[] = [];
   const spared: string[] = [];
 
-  for (const proxy of db.listStaleProxies(thresholdSeconds)) {
+  const stale = db.listStaleProxies(thresholdSeconds);
+  const confirmed = stale.filter((p) => staleAtLastCheck.get(p.proxyId) === p.lastHeartbeat);
+  staleAtLastCheck.clear();
+  for (const p of stale) staleAtLastCheck.set(p.proxyId, p.lastHeartbeat);
+
+  for (const proxy of confirmed) {
+    staleAtLastCheck.delete(proxy.proxyId);
     console.log(`[proxy] Removing stale proxy: ${proxy.proxyId} (last heartbeat: ${proxy.lastHeartbeat})`);
     db.removeProxy(proxy.proxyId);
     removed.push(proxy.proxyId);
