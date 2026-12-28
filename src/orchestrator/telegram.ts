@@ -9,10 +9,45 @@ const TELEGRAM_API = 'https://api.telegram.org';
 /** Rate limiter: max 1 message per second per chatId. */
 const lastSendTimestamps = new Map<string, number>();
 
+/** Bots cannot download anything larger than this from Telegram. */
+export const TELEGRAM_FILE_MAX_BYTES = 20 * 1024 * 1024;
+
 export type InboundTelegramMessage = {
   chatId: string;
   text: string;
 };
+
+export type TelegramFile = { fileId: string; name: string; size: number };
+
+type RawTelegramMessage = {
+  message_id: number;
+  chat: { id: number };
+  text?: string;
+  caption?: string;
+  media_group_id?: string;
+  photo?: Array<{ file_id: string; file_size?: number }>;
+  document?: { file_id: string; file_name?: string; file_size?: number };
+  voice?: unknown;
+  audio?: unknown;
+  video?: unknown;
+  video_note?: unknown;
+  sticker?: unknown;
+};
+
+/**
+ * The file in a message; null for a kind that cannot be passed on (voice, video, sticker),
+ * undefined when the message carries no media at all.
+ */
+export function telegramFileOf(m: RawTelegramMessage): TelegramFile | null | undefined {
+  // Telegram lists the same photo in several sizes, smallest first.
+  const photo = m.photo?.at(-1);
+  if (photo) return { fileId: photo.file_id, name: `telegram-${m.message_id}.jpg`, size: photo.file_size ?? 0 };
+  if (m.document) {
+    const safe = (m.document.file_name ?? 'file').replace(/[^a-zA-Z0-9._-]+/g, '-').slice(-100);
+    return { fileId: m.document.file_id, name: `telegram-${m.message_id}-${safe}`, size: m.document.file_size ?? 0 };
+  }
+  return m.voice || m.audio || m.video || m.video_note || m.sticker ? null : undefined;
+}
 
 export class TelegramDispatcher {
   private pollingAbort: AbortController | null = null;
@@ -72,15 +107,23 @@ export class TelegramDispatcher {
 
   /**
    * Start long polling for inbound messages.
-   * Calls onMessage for each text message received.
+   * Calls onMessage for each text message received, and onFile for each photo, file
+   * or unsupported kind of media (file is null for the latter).
    * Retries on error after 5s delay.
    */
-  startPolling(botToken: string, onMessage: (chatId: string, text: string) => void): void {
+  startPolling(
+    botToken: string,
+    onMessage: (chatId: string, text: string) => void,
+    onFile?: (chatId: string, caption: string, file: TelegramFile | null) => Promise<void>,
+  ): void {
     if (this.pollingAbort) {
       this.stopPolling();
     }
     this.pollingAbort = new AbortController();
     this.lastUpdateId = 0;
+
+    // Only one photo of an album carries the caption; the others need its @agent names too.
+    let album = { id: '', caption: '' };
 
     const poll = async (): Promise<void> => {
       const signal = this.pollingAbort!.signal;
@@ -96,7 +139,7 @@ export class TelegramDispatcher {
             if (!signal.aborted) await delay(5000, signal);
             continue;
           }
-          const data = await resp.json() as { ok: boolean; result: Array<{ update_id: number; message?: { chat: { id: number }; text?: string } }> };
+          const data = await resp.json() as { ok: boolean; result: Array<{ update_id: number; message?: RawTelegramMessage }> };
           if (!data.ok || !data.result) {
             if (!signal.aborted) await delay(5000, signal);
             continue;
@@ -106,6 +149,18 @@ export class TelegramDispatcher {
             if (update.message?.text) {
               const chatId = String(update.message.chat.id);
               onMessage(chatId, update.message.text);
+              continue;
+            }
+            const file = update.message ? telegramFileOf(update.message) : undefined;
+            if (update.message && file !== undefined && onFile) {
+              const m = update.message;
+              let caption = m.caption ?? '';
+              if (m.media_group_id && caption) album = { id: m.media_group_id, caption };
+              else if (m.media_group_id && m.media_group_id === album.id) {
+                caption = album.caption.match(/^(?:@[a-zA-Z0-9_-]+(?:\s+|$))+/)?.[0] ?? '';
+              }
+              // Awaited so that a text sent right after a photo does not overtake it.
+              await onFile(String(m.chat.id), caption, file);
             }
           }
         } catch (err) {
@@ -118,6 +173,19 @@ export class TelegramDispatcher {
 
     this.pollingPromise = poll();
     console.log('[telegram] Long polling started');
+  }
+
+  /** Download a file someone sent to the bot. Errors never contain the URL, which holds the token. */
+  async downloadFile(botToken: string, fileId: string): Promise<Buffer> {
+    const meta = await fetch(`${TELEGRAM_API}/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!meta.ok) throw new Error(`getFile failed (${meta.status})`);
+    const path = (await meta.json() as { result?: { file_path?: string } }).result?.file_path;
+    if (!path) throw new Error('getFile returned no path');
+    const resp = await fetch(`${TELEGRAM_API}/file/bot${botToken}/${path}`, { signal: AbortSignal.timeout(30_000) });
+    if (!resp.ok) throw new Error(`file download failed (${resp.status})`);
+    return Buffer.from(await resp.arrayBuffer());
   }
 
   /** Stop polling gracefully. */

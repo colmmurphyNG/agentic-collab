@@ -15,7 +15,7 @@ import { hostname } from 'node:os';
 import type { Database } from './database.ts';
 import type { WebSocketServer } from '../shared/websocket-server.ts';
 import type { AgentState, DashboardMessage, DecisionOption, DestinationRecord, EngineType, FileRecord, PendingMessage, ProxyCommand, ProxyResponse, ProxyRegistration, TodoStatus } from '../shared/types.ts';
-import type { TelegramDispatcher } from './telegram.ts';
+import { TELEGRAM_FILE_MAX_BYTES, type TelegramDispatcher, type TelegramFile } from './telegram.ts';
 import { sanitizeMessage, generateMessageId } from '../shared/sanitize.ts';
 import { parseCron, nextFireAt as cronNextFireAt } from '../shared/cron.ts';
 import { getVersion, versionsMatch } from '../shared/version.ts';
@@ -4126,7 +4126,86 @@ export function startTelegramPolling(ctx: RouteContext, dest: DestinationRecord)
 
   ctx.telegramDispatcher.startPolling(botToken, (incomingChatId: string, text: string) => {
     routeTelegramMessage(ctx, dest, incomingChatId, text);
-  });
+  }, (incomingChatId, caption, file) => routeTelegramFile(ctx, dest, incomingChatId, caption, file));
+}
+
+/**
+ * Save a photo or file from Telegram where the addressed agents can read it, then deliver
+ * the caption with the path like any other Telegram message. Every failure is reported
+ * back to the chat: the sender cannot see that a photo was lost.
+ */
+export async function routeTelegramFile(
+  ctx: RouteContext,
+  dest: DestinationRecord,
+  incomingChatId: string,
+  caption: string,
+  file: TelegramFile | null,
+): Promise<void> {
+  const botToken = dest.config['botToken'] as string;
+  if (incomingChatId !== String(dest.config['chatId'])) {
+    console.warn(`[telegram] Ignored a file from unknown chat ${incomingChatId}`);
+    return;
+  }
+  const reply = async (text: string): Promise<void> => {
+    await ctx.telegramDispatcher.send(botToken, incomingChatId, text).catch(() => false);
+  };
+  if (!file) return reply('Not delivered: I can only pass on text, photos and files.');
+  if (file.size > TELEGRAM_FILE_MAX_BYTES) return reply('Not delivered: the file is over 20 MB, the Telegram limit for bots.');
+
+  const tags = caption.match(/^(?:@[a-zA-Z0-9_-]+(?:\s+|$))+/)?.[0] ?? '';
+  const defaultAgent = dest.config['defaultAgent'];
+  const names = tags
+    ? [...new Set(tags.trim().split(/\s+/).map((t) => t.slice(1)))]
+    : typeof defaultAgent === 'string' ? [defaultAgent] : [];
+  if (names.length === 0) return reply('Not delivered: start the caption with an agent name, for example @tl.');
+  const text = caption.slice(tags.length).trim();
+
+  let content: Buffer;
+  try {
+    content = await ctx.telegramDispatcher.downloadFile(botToken, file.fileId);
+  } catch (err) {
+    console.error(`[telegram] Download of ${file.name} failed: ${(err as Error).message}`);
+    return reply('Not delivered: I could not download it from Telegram. Please send it again.');
+  }
+
+  for (const name of names) {
+    const agent = ctx.db.getAgent(name);
+    if (!agent) {
+      await reply(`Agent not found: ${name}`);
+      continue;
+    }
+    try {
+      const path = await saveForAgent(ctx, agent, file.name, content);
+      routeTelegramMessage(ctx, dest, incomingChatId, `@${name} ${text}${text ? '\n\n' : ''}I sent a file via Telegram: ${path}`);
+    } catch (err) {
+      console.error(`[telegram] Saving ${file.name} for ${name} failed: ${(err as Error).message}`);
+      await reply(`Not delivered to ${name}: I could not save it on the computer.`);
+    }
+  }
+}
+
+/** Write a file through the agent's proxy: into <cwd>/scratch when that exists, else <cwd>. */
+async function saveForAgent(ctx: RouteContext, agent: { cwd: string; proxyId: string | null }, filename: string, content: Buffer): Promise<string> {
+  const proxy = agent.proxyId ? ctx.db.getProxy(agent.proxyId) : null;
+  if (!proxy) throw new Error('agent has no proxy');
+  let error = '';
+  for (const cwd of [join(agent.cwd, 'scratch'), agent.cwd]) {
+    const url = new URL('/upload', `http://${proxy.host}`);
+    url.searchParams.set('cwd', cwd);
+    url.searchParams.set('filename', filename);
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-proxy-token': proxy.token },
+      body: new Uint8Array(content),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const result = await resp.json() as { ok: boolean; data?: { path?: string }; error?: string };
+    if (result.ok && result.data?.path) return result.data.path;
+    error = result.error ?? `proxy answered ${resp.status}`;
+    // 400 is what the proxy says when the folder does not exist; anything else is a real failure.
+    if (resp.status !== 400) break;
+  }
+  throw new Error(error);
 }
 
 /**

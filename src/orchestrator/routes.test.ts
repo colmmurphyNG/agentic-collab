@@ -1,13 +1,13 @@
 import './fast-lifecycle-delays.test-setup.ts';
 import { UsagePoller } from './usage-poller.ts';
-import { describe, it, before, after, beforeEach } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Database } from './database.ts';
-import { createRouter, scratchIndexerState, routeTelegramMessage, pruneJunkFiles, isJunkFile, isPublicRead, parseThreadsLimit, THREADS_DEFAULT_LIMIT, THREADS_MAX_LIMIT, type RouteContext } from './routes.ts';
+import { createRouter, scratchIndexerState, routeTelegramMessage, routeTelegramFile, pruneJunkFiles, isJunkFile, isPublicRead, parseThreadsLimit, THREADS_DEFAULT_LIMIT, THREADS_MAX_LIMIT, type RouteContext } from './routes.ts';
 import { recordTelegramInbound, listTelegramRoutes, _resetTelegramRoutes } from './telegram-routing.ts';
 import type { TelegramDispatcher } from './telegram.ts';
 import { WebSocketServer } from '../shared/websocket-server.ts';
@@ -1385,6 +1385,77 @@ describe('routeTelegramMessage — inbound routing', () => {
     assert.equal(db.listPendingMessages('dev').length, 0, '/quiet is not a message for an agent');
     assert.equal(sent.length, 1, 'the operator gets one confirmation');
     assert.match(sent[0]!, /quiet/i);
+  });
+
+  describe('photos and files', () => {
+    const photo = { fileId: 'f1', name: 'telegram-7.jpg', size: 5 };
+    let proxy: Server;
+    let folders: string[];
+    let sent: string[];
+    let fileCtx: RouteContext;
+
+    beforeEach(async () => {
+      folders = [];
+      sent = [];
+      // Stands in for the proxy: only /work exists, /work/scratch does not.
+      proxy = createServer((req, res) => {
+        const url = new URL(req.url!, 'http://localhost');
+        const cwd = url.searchParams.get('cwd')!;
+        folders.push(cwd);
+        req.resume().on('end', () => {
+          const ok = cwd === '/work';
+          res.writeHead(ok ? 200 : cwd.startsWith('/broken') ? 500 : 400);
+          res.end(JSON.stringify(ok ? { ok, data: { path: `${cwd}/${url.searchParams.get('filename')}` } } : { ok, error: 'no' }));
+        });
+      });
+      await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+      db.registerProxy('p1', 'tok', `127.0.0.1:${(proxy.address() as { port: number }).port}`);
+      db.createAgent({ name: 'dev', engine: 'claude', cwd: '/work', proxyId: 'p1' });
+      fileCtx = {
+        ...ctx,
+        telegramDispatcher: {
+          send: async (_t: string, _c: string, text: string) => { sent.push(text); return true; },
+          downloadFile: async () => Buffer.from('image'),
+        } as unknown as typeof ctx.telegramDispatcher,
+      };
+    });
+
+    afterEach(() => { proxy.close(); });
+
+    it('delivers the caption and the saved path to the named agent, and arms the reply route', async () => {
+      await routeTelegramFile(fileCtx, makeDest(), '12345', '@dev what is this?', photo);
+      assert.deepEqual(folders, ['/work/scratch', '/work']);
+      assert.equal(db.listPendingMessages('dev')[0]!.envelope, 'what is this?\n\nI sent a file via Telegram: /work/telegram-7.jpg');
+      assert.equal(listTelegramRoutes().length, 1);
+      assert.deepEqual(sent, []);
+    });
+
+    it('accepts a caption that is only a name, and no caption at all', async () => {
+      await routeTelegramFile(fileCtx, makeDest(), '12345', '@dev', photo);
+      await routeTelegramFile(fileCtx, makeDest({ defaultAgent: 'dev' }), '12345', '', photo);
+      const texts = db.listPendingMessages('dev').map((m) => m.envelope);
+      assert.deepEqual(texts, Array(2).fill('I sent a file via Telegram: /work/telegram-7.jpg'));
+    });
+
+    it('ignores files from any chat but the configured one', async () => {
+      await routeTelegramFile(fileCtx, makeDest({ defaultAgent: 'dev' }), '999', '', photo);
+      assert.equal(db.listPendingMessages('dev').length, 0);
+      assert.deepEqual([folders, sent], [[], []]);
+    });
+
+    it('tells the sender whenever something is not delivered', async () => {
+      db.createAgent({ name: 'broken', engine: 'claude', cwd: '/broken', proxyId: 'p1' });
+      const dest = makeDest();
+      await routeTelegramFile(fileCtx, dest, '12345', '@dev', null);
+      await routeTelegramFile(fileCtx, dest, '12345', '@dev', { ...photo, size: 21 * 1024 * 1024 });
+      await routeTelegramFile(fileCtx, dest, '12345', 'no name', photo);
+      await routeTelegramFile(fileCtx, dest, '12345', '@nobody hi', photo);
+      await routeTelegramFile(fileCtx, dest, '12345', '@broken hi', photo);
+      fileCtx.telegramDispatcher.downloadFile = async () => { throw new Error('down'); };
+      await routeTelegramFile(fileCtx, dest, '12345', '@dev hi', photo);
+      assert.equal(sent.length, 6);
+      assert.equal(db.listPendingMessages('dev').length, 0);
+    });
   });
 
   it('routes an @-prefixed message to the named agent', () => {
