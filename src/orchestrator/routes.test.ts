@@ -1387,6 +1387,41 @@ describe('routeTelegramMessage — inbound routing', () => {
     assert.match(sent[0]!, /quiet/i);
   });
 
+  it('should ignore every message from a chat other than the configured one', () => {
+    db.createAgent({ name: 'dev', engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
+    db.registerProxy('p1', 'tok', 'localhost:3100');
+    recordTelegramInbound('dev', 'tg', '12345');
+    const sent: string[] = [];
+    const strangerCtx: RouteContext = {
+      ...ctx,
+      telegramDispatcher: {
+        send: async (_t: string, _c: string, text: string) => { sent.push(text); return true; },
+      } as unknown as typeof ctx.telegramDispatcher,
+    };
+
+    for (const text of ['@dev hello', 'hello', '@nobody hello', '/quiet']) {
+      routeTelegramMessage(strangerCtx, makeDest({ defaultAgent: 'dev' }), '999', text);
+      routeTelegramMessage(strangerCtx, makeDest(), '999', text);
+    }
+
+    assert.equal(db.listPendingMessages('dev').length, 0, 'nothing reaches an agent');
+    assert.deepEqual(db.getDashboardThreads(), {}, 'nothing reaches the dashboard');
+    assert.deepEqual(sent, [], 'the stranger gets no answer');
+    assert.deepEqual(listTelegramRoutes().map((r) => r.chatId), ['12345'], 'the armed route is untouched');
+  });
+
+  it('should compare chat ids as text, and accept nobody when none is configured', () => {
+    db.createAgent({ name: 'dev', engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
+    db.registerProxy('p1', 'tok', 'localhost:3100');
+    const dest = makeDest();
+
+    routeTelegramMessage(ctx, { ...dest, config: { botToken: 'fake:token' } }, '12345', '@dev no chat configured');
+    assert.equal(db.listPendingMessages('dev').length, 0);
+
+    routeTelegramMessage(ctx, { ...dest, config: { ...dest.config, chatId: 12345 } }, '12345', '@dev numeric id');
+    assert.equal(db.listPendingMessages('dev').length, 1);
+  });
+
   describe('photos and files', () => {
     const photo = { fileId: 'f1', name: 'telegram-7.jpg', size: 5 };
     let proxy: Server;
