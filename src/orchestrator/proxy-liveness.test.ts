@@ -62,14 +62,51 @@ describe('proxy liveness', () => {
       db.updateAgentState(name, 'active', a.version, { proxyId, tmuxSession: `agent-${name}` });
     }
 
+    function reapTwice(db: Database): ReturnType<typeof reapStaleProxies> {
+      reapStaleProxies(db, 45);
+      return reapStaleProxies(db, 45);
+    }
+
+    function setHeartbeat(db: Database, proxyId: string, iso: string): void {
+      db.rawDb.prepare('UPDATE proxies SET last_heartbeat = ? WHERE proxy_id = ?').run(iso, proxyId);
+    }
+
+    it('should keep agents running when the host wakes and the proxy then reports in', () => {
+      withDb((db) => {
+        db.registerProxy('p-slept', 'tok', 'localhost:3100');
+        addRunningAgent(db, 'sleeper', 'p-slept');
+        markProxyAlive('p-slept');
+
+        setHeartbeat(db, 'p-slept', '2020-01-01T00:00:00Z');
+        assert.deepEqual(reapStaleProxies(db, 45).removed, [], 'first check after waking');
+        db.updateProxyHeartbeat('p-slept');
+        assert.deepEqual(reapStaleProxies(db, 45).removed, [], 'the proxy has reported in');
+
+        assert.equal(db.getAgent('sleeper')!.state, 'active');
+      });
+    });
+
+    it('should start again when a heartbeat arrived between two sleeps', () => {
+      withDb((db) => {
+        db.registerProxy('p-naps', 'tok', 'localhost:3100');
+        addRunningAgent(db, 'napper', 'p-naps');
+        markProxyAlive('p-naps');
+
+        setHeartbeat(db, 'p-naps', '2020-01-01T00:00:00Z');
+        reapStaleProxies(db, 45);
+        setHeartbeat(db, 'p-naps', '2020-01-01T01:00:00Z');
+        assert.deepEqual(reapStaleProxies(db, 45).removed, []);
+        assert.deepEqual(reapStaleProxies(db, 45).removed, ['p-naps'], 'no heartbeat since the last check');
+      });
+    });
+
     it('should spare agents of a proxy never heard from since startup', () => {
       withDb((db) => {
         db.registerProxy('p-slow', 'tok', 'localhost:3100');
         addRunningAgent(db, 'waiting', 'p-slow');
 
-        // threshold 0 => the record counts as stale immediately, which is what
-        // the startup heartbeat refresh produces in the real incident.
-        const result = reapStaleProxies(db, 0);
+        setHeartbeat(db, 'p-slow', '2020-01-01T00:00:00Z');
+        const result = reapTwice(db);
 
         assert.deepEqual(result.removed, ['p-slow']);
         assert.deepEqual(result.failed, [], 'no agent may be failed for a proxy we never heard from');
@@ -84,8 +121,9 @@ describe('proxy liveness', () => {
         db.registerProxy('p-gone', 'tok', 'localhost:3100');
         addRunningAgent(db, 'orphaned', 'p-gone');
         markProxyAlive('p-gone');
+        setHeartbeat(db, 'p-gone', '2020-01-01T00:00:00Z');
 
-        const result = reapStaleProxies(db, 0);
+        const result = reapTwice(db);
 
         assert.deepEqual(result.removed, ['p-gone']);
         assert.deepEqual(result.failed, ['orphaned'], 'a confirmed-then-absent proxy does orphan its agents');
@@ -115,8 +153,9 @@ describe('proxy liveness', () => {
         db.registerProxy('p-dead', 'tok', 'localhost:3100');
         db.createAgent({ name: 'parked', engine: 'claude', cwd: '/tmp', proxyId: 'p-dead' });
         markProxyAlive('p-dead');
+        setHeartbeat(db, 'p-dead', '2020-01-01T00:00:00Z');
 
-        const result = reapStaleProxies(db, 0);
+        const result = reapTwice(db);
 
         assert.deepEqual(result.failed, [], 'a suspended or void agent has nothing to lose');
         assert.notEqual(db.getAgent('parked')!.state, 'failed');
