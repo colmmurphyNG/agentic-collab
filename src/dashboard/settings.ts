@@ -6,6 +6,7 @@
 import { state, authHeaders } from '/dashboard/assets/state.ts';
 import { esc, showToast, confirmAction } from '/dashboard/assets/utils.ts';
 import { icon } from '/dashboard/assets/icons.ts';
+import { pageRowsHtml, pagesSectionHtml } from '/dashboard/assets/pages-section-html.ts';
 
 const PREFS_KEY = 'dashboardPrefs';
 
@@ -403,6 +404,7 @@ function yamlToConfig(yaml, name) {
 export class SettingsPanel extends HTMLElement {
   _editingConfig = null;
   _addingDest = false;
+  _pagesOpen = false;
 
   render() {
     const configs = state.engineConfigs || [];
@@ -469,48 +471,6 @@ export class SettingsPanel extends HTMLElement {
     html += '</div>';
     html += '</div>';
 
-    // ── Pages ──
-    html += '<div class="settings-section">';
-    html += '<h3>Published Pages</h3>';
-    const pages = state.pages || [];
-    if (pages.length === 0) {
-      html += '<p class="settings-hint">No pages published. Agents can publish via <code>collab publish &lt;slug&gt; &lt;dir&gt;</code></p>';
-    } else {
-      for (const page of pages) {
-        const size = page.totalBytes >= 1024 * 1024 ? (page.totalBytes / 1024 / 1024).toFixed(1) + ' MB' : (page.totalBytes / 1024).toFixed(0) + ' KB';
-        html += '<div class="config-card">';
-        html += `<div class="config-header">`;
-        html += `<span class="config-name"><a href="/pages/${esc(page.slug)}" target="_blank" style="color:var(--accent);text-decoration:none">${esc(page.slug)}</a></span>`;
-        html += `<span class="config-actions">`;
-        html += `<span style="font-size:11px;color:var(--text-dim)">${esc(String(page.fileCount))} files · ${size}${page.agent ? ' · ' + esc(page.agent) : ''}</span>`;
-        html += `<button class="config-action-btn config-delete-btn" data-page-delete="${esc(page.slug)}">${icon.trash(12)} Delete</button>`;
-        html += `</span></div>`;
-        html += '</div>';
-      }
-    }
-    html += '</div>';
-
-    // ── Data Stores ──
-    html += '<div class="settings-section">';
-    html += '<h3>Data Stores</h3>';
-    const stores = state.stores || [];
-    if (stores.length === 0) {
-      html += '<p class="settings-hint">No data stores. Agents can create stores via <code>collab store create &lt;name&gt;</code></p>';
-    } else {
-      for (const store of stores) {
-        const updated = store.updatedAt ? new Date(store.updatedAt).toLocaleDateString() : '';
-        html += '<div class="config-card">';
-        html += `<div class="config-header">`;
-        html += `<span class="config-name">${esc(store.name)}</span>`;
-        html += `<span class="config-actions">`;
-        html += `<span style="font-size:11px;color:var(--text-dim)">${updated ? 'updated ' + esc(updated) : ''}${store.agent ? (updated ? ' · ' : '') + esc(store.agent) : ''}</span>`;
-        html += `<button class="config-action-btn config-delete-btn" data-store-delete="${esc(store.name)}">${icon.trash(12)} Delete</button>`;
-        html += `</span></div>`;
-        html += '</div>';
-      }
-    }
-    html += '</div>';
-
     // ── Destinations (Telegram, etc.) ──
     html += '<div class="settings-section">';
     html += '<h3>Destinations</h3>';
@@ -548,6 +508,30 @@ export class SettingsPanel extends HTMLElement {
     html += '</div>';
     html += '</div>';
 
+    // ── Data Stores ──
+    html += '<div class="settings-section">';
+    html += '<h3>Data Stores</h3>';
+    const stores = state.stores || [];
+    if (stores.length === 0) {
+      html += '<p class="settings-hint">No data stores. Agents can create stores via <code>collab store create &lt;name&gt;</code></p>';
+    } else {
+      for (const store of stores) {
+        const updated = store.updatedAt ? new Date(store.updatedAt).toLocaleDateString() : '';
+        html += '<div class="config-card">';
+        html += `<div class="config-header">`;
+        html += `<span class="config-name">${esc(store.name)}</span>`;
+        html += `<span class="config-actions">`;
+        html += `<span style="font-size:11px;color:var(--text-dim)">${updated ? 'updated ' + esc(updated) : ''}${store.agent ? (updated ? ' · ' : '') + esc(store.agent) : ''}</span>`;
+        html += `<button class="config-action-btn config-delete-btn" data-store-delete="${esc(store.name)}">${icon.trash(12)} Delete</button>`;
+        html += `</span></div>`;
+        html += '</div>';
+      }
+    }
+    html += '</div>';
+
+    // ── Pages ──
+    html += pagesSectionHtml(state.pages || [], this._pagesOpen, icon.trash(12));
+
     html += '</div>';
     this.innerHTML = html;
     this._bindEvents();
@@ -567,22 +551,7 @@ export class SettingsPanel extends HTMLElement {
     }
   }
 
-  _bindEvents() {
-    this.querySelector('#settingsCloseBtn')?.addEventListener('click', () => {
-      this.dispatchEvent(new CustomEvent('close-settings', { bubbles: true }));
-    });
-
-    this.querySelector('#newConfigBtn')?.addEventListener('click', () => {
-      this._editingConfig = '__new__';
-      this.render();
-    });
-
-    this.querySelector('#resetDefaultsBtn')?.addEventListener('click', async () => {
-      if (await confirmAction('Reset default engine configs (claude, codex, opencode) to built-in defaults? Custom edits to these configs will be lost.')) {
-        await this._resetDefaults();
-      }
-    });
-
+  _bindPageDeletes() {
     this.querySelectorAll('[data-page-delete]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const slug = btn.dataset.pageDelete;
@@ -600,6 +569,32 @@ export class SettingsPanel extends HTMLElement {
           } catch { showToast('Network error', 'error'); }
         }
       });
+    });
+  }
+
+  _bindEvents() {
+    this.querySelector('#settingsCloseBtn')?.addEventListener('click', () => {
+      this.dispatchEvent(new CustomEvent('close-settings', { bubbles: true }));
+    });
+
+    this.querySelector('#newConfigBtn')?.addEventListener('click', () => {
+      this._editingConfig = '__new__';
+      this.render();
+    });
+
+    this.querySelector('#resetDefaultsBtn')?.addEventListener('click', async () => {
+      if (await confirmAction('Reset default engine configs (claude, codex, opencode) to built-in defaults? Custom edits to these configs will be lost.')) {
+        await this._resetDefaults();
+      }
+    });
+
+    this._bindPageDeletes();
+    this.querySelector('#pagesDetails')?.addEventListener('toggle', (e) => {
+      if (e.target.open === this._pagesOpen) return;
+      this._pagesOpen = e.target.open;
+      // Fill the list on its own: a full render would drop text typed in an open form.
+      this.querySelector('#pagesList').innerHTML = this._pagesOpen ? pageRowsHtml(state.pages || [], icon.trash(12)) : '';
+      this._bindPageDeletes();
     });
 
     this.querySelectorAll('[data-dest-test]').forEach((btn) => {
