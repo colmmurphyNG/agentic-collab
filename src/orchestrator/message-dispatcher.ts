@@ -3,7 +3,8 @@
  *
  * Sole owner of message delivery — the health monitor does not participate.
  * Triggered immediately on enqueue via tryDeliver(agentName), with a drain
- * loop (6s interval, max 20 attempts) for batch delivery.
+ * loop (6s interval, max 20 attempts) for batch delivery. A periodic sweep
+ * picks up whatever a drain loop left behind, once the agent is reachable.
  *
  * Delivery is immediate when an agent can accept lifecycle actions. The
  * dispatcher does not gate on pane capture or persisted idle state.
@@ -13,9 +14,9 @@
  * or exhausts its attempts.
  */
 
-import type { Database } from './database.ts';
+import { Database } from './database.ts';
 import type { LockManager } from '../shared/lock.ts';
-import type { ProxyCommand, ProxyResponse, PendingMessage, DashboardMessage } from '../shared/types.ts';
+import type { ProxyCommand, ProxyResponse, PendingMessage, DashboardMessage, AgentRecord } from '../shared/types.ts';
 import { canSuspend } from '../shared/agent-entity.ts';
 import { deliverToAgent, resumeAgent, type LifecycleContext } from './lifecycle.ts';
 
@@ -68,7 +69,10 @@ export class MessageDispatcher {
   private readonly coolDownUntil = new Map<string, number>();
   private static readonly DRAIN_INTERVAL_MS = 6000;
   private static readonly DRAIN_MAX_ATTEMPTS = 20;
-  private static readonly STALE_ATTEMPT_TIMEOUT_S = 60;
+  private static readonly SWEEP_INTERVAL_MS = 60_000;
+  /** A message still undelivered after this long fails, and its sender is told. */
+  static readonly MAX_PENDING_HOURS = 24;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Cool-down period after lifecycle operations (ms). */
   static readonly LIFECYCLE_COOLDOWN_MS = 300;
 
@@ -121,14 +125,11 @@ export class MessageDispatcher {
    * failure (to retry delivery) — preventing fire-and-forget loss.
    */
   async tryDeliver(agentName: string): Promise<boolean> {
-    // Recover any stale delivery attempts before trying
-    this.db.resetStaleAttempts(MessageDispatcher.STALE_ATTEMPT_TIMEOUT_S);
-
     await this.wakeIfSuspended(agentName);
 
     const agent = this.db.getAgent(agentName);
-    if (!agent || !agent.proxyId || !canSuspend(agent)) {
-      console.log(`[dispatcher] Cannot deliver to ${agentName}: ${!agent ? 'not found' : !agent.proxyId ? 'no proxy' : `state=${agent.state}`}`);
+    if (!agent || !this.isReachable(agent)) {
+      console.log(`[dispatcher] Cannot deliver to ${agentName}: ${!agent ? 'not found' : !agent.proxyId ? 'no proxy' : `state=${agent.state}, proxy=${agent.proxyId}`}`);
       // Still schedule drain if there are pending messages — agent may become available
       const pending = this.db.getDeliverableMessages(agentName);
       if (pending.length > 0) {
@@ -153,6 +154,8 @@ export class MessageDispatcher {
    * Called at startup to resume delivery of messages queued before restart.
    */
   async drainPending(): Promise<void> {
+    this.db.releaseInterruptedAttempts();
+    this.expireOldMessages();
     const agents = this.db.agentsWithPendingMessages();
     if (agents.length === 0) return;
     console.log(`[dispatcher] Startup sweep: ${agents.length} agent(s) with pending messages`);
@@ -163,10 +166,54 @@ export class MessageDispatcher {
     }
   }
 
+  /** Start the periodic sweep. Call after drainPending. */
+  startSweep(): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => {
+      this.sweep().catch((err) => {
+        console.error('[dispatcher] Sweep failed:', (err as Error).message);
+      });
+    }, MessageDispatcher.SWEEP_INTERVAL_MS);
+  }
+
+  /**
+   * Fail messages that are too old, then retry the rest for every reachable agent.
+   * Suspended agents are left alone: waking them is tied to a new message arriving.
+   */
+  async sweep(): Promise<void> {
+    this.expireOldMessages();
+    for (const agentName of this.db.agentsWithPendingMessages()) {
+      const agent = this.db.getAgent(agentName);
+      if (!agent || !this.isReachable(agent)) continue;
+      if (this.db.getDeliverableMessages(agentName).length === 0) continue;
+      try {
+        await this.tryDeliver(agentName);
+      } catch (err) {
+        console.error(`[dispatcher] Sweep delivery failed for ${agentName}:`, (err as Error).message);
+      }
+    }
+  }
+
+  private isReachable(agent: AgentRecord): boolean {
+    return canSuspend(agent) && !!agent.proxyId && this.db.getProxy(agent.proxyId) !== undefined;
+  }
+
+  private expireOldMessages(): void {
+    for (const message of this.db.expirePendingMessages(MessageDispatcher.MAX_PENDING_HOURS)) {
+      console.log(`[dispatcher] Message ${message.id} to ${message.targetAgent} expired undelivered`);
+      this.onQueueUpdate(message);
+      // Counts above the limit come from an old bug that postponed messages for months.
+      // Those senders have long moved on, so do not wake them.
+      if (message.retryCount <= Database.MAX_DELIVERY_RETRIES) this.notifySender(message);
+    }
+  }
+
   /**
    * Clean up drain timers on shutdown.
    */
   stop(): void {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer = null;
     for (const timer of this.drainTimers.values()) {
       clearTimeout(timer);
     }
@@ -228,13 +275,10 @@ export class MessageDispatcher {
     const timer = setTimeout(async () => {
       this.drainTimers.delete(agentName);
       try {
-        // Recover stale attempts before each drain cycle
-        this.db.resetStaleAttempts(MessageDispatcher.STALE_ATTEMPT_TIMEOUT_S);
-
         await this.wakeIfSuspended(agentName);
 
         const agent = this.db.getAgent(agentName);
-        if (!agent || !agent.proxyId || !canSuspend(agent)) {
+        if (!agent || !this.isReachable(agent)) {
           this.draining.delete(agentName);
           return;
         }
@@ -281,29 +325,17 @@ export class MessageDispatcher {
 
       const agent = this.db.getAgent(agentName);
       if (!agent || !agent.proxyId) {
-        this.db.markAttemptFailed(message.id, 'Agent not available or has no proxy');
-        const updated = this.db.getPendingMessageById(message.id);
-        if (updated) {
-          this.onQueueUpdate(updated);
-          if (updated.status === 'failed') {
-            this.autoReplyToSender(updated);
-          }
-        }
+        this.recordFailedAttempt(message.id, 'Agent not available or has no proxy');
         return false;
       }
 
       const lifecycleCtx = this.makeLifecycleCtx();
-      const error = await deliverToAgent(lifecycleCtx, agent, message.envelope);
+      // A lock timeout throws instead of returning an error; it is a failed attempt too.
+      const error = await deliverToAgent(lifecycleCtx, agent, message.envelope)
+        .catch((err: unknown) => (err as Error).message || 'Unknown delivery error');
 
       if (error) {
-        this.db.markAttemptFailed(message.id, error);
-        const updated = this.db.getPendingMessageById(message.id);
-        if (updated) {
-          this.onQueueUpdate(updated);
-          if (updated.status === 'failed') {
-            this.autoReplyToSender(updated);
-          }
-        }
+        this.recordFailedAttempt(message.id, error);
         return false;
       }
 
@@ -319,26 +351,39 @@ export class MessageDispatcher {
     }
   }
 
+  private recordFailedAttempt(id: number, error: string): void {
+    this.db.markAttemptFailed(id, error);
+    const updated = this.db.getPendingMessageById(id);
+    if (!updated) return;
+    console.log(`[dispatcher] Attempt ${updated.retryCount} for message ${id} to ${updated.targetAgent} failed: ${error}`);
+    this.onQueueUpdate(updated);
+    if (updated.status === 'failed') this.notifySender(updated);
+  }
+
   /**
-   * Auto-reply to sender when delivery permanently fails.
+   * Tell the sender that delivery permanently failed. Senders that are not agents
+   * (the operator, Telegram, jobs) get it in the target agent's dashboard thread.
    */
-  private autoReplyToSender(message: PendingMessage): void {
-    const failureText = `[system] Delivery to ${message.targetAgent} failed after ${message.retryCount} attempts: ${message.error ?? 'unknown error'}`;
+  private notifySender(message: PendingMessage): void {
+    const failureText = `[system] Message ${message.id} to ${message.targetAgent} was not delivered (${message.retryCount} attempts): ${message.error ?? 'unknown error'}. Send it again if it still matters.`;
 
     try {
-      if (message.sourceAgent) {
+      if (message.sourceAgent && this.db.getAgent(message.sourceAgent)) {
         const reply = this.db.enqueueMessage({
           sourceAgent: null,
           targetAgent: message.sourceAgent,
           envelope: failureText,
         });
         this.onQueueUpdate(reply);
+        this.tryDeliver(message.sourceAgent).catch((err) => {
+          console.error(`[dispatcher] Failure notice to ${message.sourceAgent} not delivered:`, (err as Error).message);
+        });
       } else {
         const msg = this.db.addDashboardMessage(message.targetAgent, 'from_agent', failureText, { topic: 'system' });
         this.onDashboardMessage(msg);
       }
     } catch (err) {
-      console.error(`[dispatcher] Failed to enqueue auto-reply for ${message.targetAgent}:`, (err as Error).message);
+      console.error(`[dispatcher] Failed to enqueue failure notice for ${message.targetAgent}:`, (err as Error).message);
     }
   }
 

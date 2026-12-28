@@ -855,32 +855,40 @@ export class Database {
     const retryCount = (row['retry_count'] as number) + 1;
     if (retryCount >= maxRetries) {
       this.db.prepare(`
-        UPDATE pending_messages SET status = 'failed', retry_count = ?, error = ? WHERE id = ?
+        UPDATE pending_messages SET status = 'failed', retry_count = ?, error = ?, last_attempt_at = NULL WHERE id = ?
       `).run(retryCount, error, id);
     } else {
       // Exponential backoff: 30s, 60s, 120s, 240s, 480s
       const backoffSeconds = 30 * Math.pow(2, retryCount - 1);
       this.db.prepare(`
         UPDATE pending_messages
-        SET retry_count = ?, error = ?,
+        SET retry_count = ?, error = ?, last_attempt_at = NULL,
             next_attempt_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+' || ? || ' seconds')
         WHERE id = ?
       `).run(retryCount, error, backoffSeconds, id);
     }
   }
 
-  resetStaleAttempts(timeoutSeconds = 60): number {
+  /**
+   * Make messages whose delivery was cut off by a restart deliverable again. A pending row
+   * carries last_attempt_at only while an attempt is running, so call this at startup only.
+   */
+  releaseInterruptedAttempts(): number {
     const result = this.db.prepare(`
-      UPDATE pending_messages
-      SET retry_count = retry_count + 1,
-          error = 'Delivery attempt timed out',
-          next_attempt_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+30 seconds')
-      WHERE status = 'pending'
-        AND last_attempt_at IS NOT NULL
-        AND delivered_at IS NULL
-        AND julianday('now') - julianday(last_attempt_at) > ? / 86400.0
-    `).run(timeoutSeconds);
-    return result.changes;
+      UPDATE pending_messages SET last_attempt_at = NULL, next_attempt_at = NULL
+      WHERE status = 'pending' AND last_attempt_at IS NOT NULL
+    `).run();
+    return Number(result.changes);
+  }
+
+  /** Fail every message still pending after `maxAgeHours`, and return those rows. */
+  expirePendingMessages(maxAgeHours: number): PendingMessage[] {
+    const rows = this.db.prepare(`
+      UPDATE pending_messages SET status = 'failed', error = ?, last_attempt_at = NULL
+      WHERE status = 'pending' AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || ? || ' hours')
+      RETURNING *
+    `).all(`Not delivered within ${maxAgeHours} hours`, maxAgeHours) as Array<Record<string, unknown>>;
+    return rows.map(mapPendingMessageRow);
   }
 
   linkDashboardMessageToQueue(dashboardMsgId: number, queueId: number): void {

@@ -519,5 +519,6 @@ server.listen(PORT, '0.0.0.0', async () => {
     messageDispatcher.drainPending().catch((err) => {
       console.error('[orchestrator] Startup message sweep failed:', err);
     });
+    messageDispatcher.startSweep();
   }, 10_000);
 });

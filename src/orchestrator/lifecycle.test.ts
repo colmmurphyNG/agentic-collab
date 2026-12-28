@@ -10,7 +10,7 @@ import type { ProxyCommand, ProxyResponse } from '../shared/types.ts';
 import { shellQuote } from '../shared/utils.ts';
 import {
   spawnAgent, resumeAgent, suspendAgent, destroyAgent,
-  reloadAgent, deliverToAgent, interruptAgent, compactAgent, killAgent, startWatchdog,
+  reloadAgent, deliverToAgent, isMenuOpen, isDeliveryUnsent, DELIVERY_TYPED_PREFIX, interruptAgent, compactAgent, killAgent, startWatchdog,
   executeCustomButton, executeIndicatorAction, normalizePipelineSteps,
   claudeAddDirFlags, withLaunchEnv, composeHandoffBody, HANDOFF_MESSAGE_MAX_CHARS, routeCustomButtonSteps,
   _resetLitellmKeysCacheForTesting,
@@ -544,6 +544,72 @@ describe('Lifecycle', () => {
 
       assert.match(err ?? '', /\/status/);
       assert.equal(sim.log.some(l => l.startsWith('paste:')), false, 'nothing may be typed into the modal');
+    });
+  });
+
+  describe('delivery check in the agent pane', () => {
+    const RULE = '─'.repeat(60);
+    const IDLE = '  ⏵⏵ bypass permissions on (shift+tab to cycle)';
+    const BUSY = `${IDLE} · esc to interrupt`;
+    const box = (typed: string, footer: string, above = '✻ Baked for 9s · done 19:29') =>
+      [above, RULE, `❯ ${typed}`, RULE, '  ~/dev  Opus  ctx: 9% used', footer].join('\n');
+    const MENU = ['Which one?', '❯ 1. First', '  2. Second', RULE, 'Enter to select · ↑/↓ to navigate · Esc to cancel'].join('\n');
+    const held = `${DELIVERY_TYPED_PREFIX}[Pasted text #1 +4 lines]`;
+
+    it('sees a menu only when it has replaced the input box', () => {
+      assert.equal(isMenuOpen(MENU), true);
+      assert.equal(isMenuOpen(`${RULE}\n${MENU}`), true);
+      assert.equal(isMenuOpen('  ❯ 7.  Haiku ✔\n  ↑/↓ to navigate · enter to save · esc to cancel'), true, 'the /model menu');
+      assert.equal(isMenuOpen(box('', IDLE, 'It said "Enter to select · Esc to cancel"')), false);
+      assert.equal(isMenuOpen(box('', BUSY)), false);
+      assert.equal(isMenuOpen('$ '), false);
+    });
+
+    it('calls a delivery unsent only when the agent is idle', () => {
+      assert.equal(isDeliveryUnsent(box(held, IDLE)), true);
+      assert.equal(isDeliveryUnsent(box(held, BUSY)), false, 'queued behind the current turn');
+      assert.equal(isDeliveryUnsent(box(held, IDLE, '✽ Compacting… (4s)')), false);
+      assert.equal(isDeliveryUnsent(box('', IDLE)), false);
+      assert.equal(isDeliveryUnsent(box('Standing by.', IDLE)), false, 'a suggestion is not our text');
+      assert.equal(isDeliveryUnsent([`❯ ${held}`, box('', IDLE)].join('\n')), false, 'a sent message in the transcript');
+    });
+
+    async function deliver(name: string, pane: (enters: number) => string) {
+      db.createAgent({ name, engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
+      db.registerProxy('p1', 'tok', 'localhost:3100');
+      let enters = 0;
+      let pastes = 0;
+      const c: LifecycleContext = { ...ctx, proxyDispatch: async (_p, cmd) => {
+        if (cmd.action === 'paste') pastes++;
+        if (cmd.action === 'send_keys' && cmd.keys === 'Enter') enters++;
+        return cmd.action === 'capture' ? { ok: true, data: pastes ? pane(enters) : pane(-1) } : { ok: true };
+      } };
+      const err = await deliverToAgent(c, db.getAgent(name)!, 'hello');
+      return { err, enters, pastes };
+    }
+
+    it('does not type into an open menu', async () => {
+      const r = await deliver('dc-menu', () => MENU);
+      assert.match(r.err ?? '', /menu is open/);
+      assert.equal(r.pastes, 0);
+    });
+
+    it('presses Enter again when the first one was lost', async () => {
+      const r = await deliver('dc-enter', (n) => box(n === 1 ? held : '', IDLE));
+      assert.equal(r.err, null);
+      assert.equal(r.enters, 2);
+      assert.equal(r.pastes, 1);
+    });
+
+    it('reports an error when the text never leaves the box', async () => {
+      const r = await deliver('dc-stuck', (n) => box(n < 0 ? '' : held, IDLE));
+      assert.match(r.err ?? '', /still unsent/);
+    });
+
+    it('treats a message queued by a busy agent as delivered', async () => {
+      const r = await deliver('dc-busy', (n) => box(n < 0 ? '' : held, BUSY));
+      assert.equal(r.err, null);
+      assert.equal(r.enters, 1);
     });
   });
 

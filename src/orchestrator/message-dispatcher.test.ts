@@ -162,4 +162,110 @@ describe('MessageDispatcher', () => {
       dispatcher.stop();
     }
   });
+
+  describe('messages that could not be delivered', () => {
+    const ok = async (): Promise<ProxyResponse> => ({ ok: true });
+    function agent(name: string, state: AgentState = 'active'): void {
+      db.createAgent({ name, engine: 'codex', cwd: '/tmp', proxyId: 'p1' });
+      setAgentState(name, state);
+    }
+    const age = (id: number, retries = 0) => db.rawDb
+      .prepare("UPDATE pending_messages SET created_at = '2020-01-01T00:00:00Z', retry_count = ? WHERE id = ?").run(retries, id);
+
+    it('other agents\' traffic does not postpone a failed message', async () => {
+      agent('a-fail');
+      agent('a-busy');
+      const msg = db.enqueueMessage({ sourceAgent: null, targetAgent: 'a-fail', envelope: 'x' });
+      const dispatcher = makeDispatcher(async () => ({ ok: false, error: 'down' }));
+      try {
+        await dispatcher.tryDeliver('a-fail');
+        db.rawDb.prepare("UPDATE pending_messages SET next_attempt_at = '2020-01-01T00:00:00Z' WHERE id = ?").run(msg.id);
+        await dispatcher.tryDeliver('a-busy');
+        const row = db.getPendingMessageById(msg.id)!;
+        assert.equal(row.retryCount, 1);
+        assert.equal(row.nextAttemptAt, '2020-01-01T00:00:00Z');
+      } finally { dispatcher.stop(); }
+    });
+
+    it('the sweep delivers once the proxy is back, and uses no retry while it is away', async () => {
+      agent('a-back');
+      const msg = db.enqueueMessage({ sourceAgent: null, targetAgent: 'a-back', envelope: 'x' });
+      const dispatcher = makeDispatcher(ok);
+      try {
+        db.removeProxy('p1');
+        await dispatcher.sweep();
+        assert.equal(db.getPendingMessageById(msg.id)!.status, 'pending');
+        assert.equal(db.getPendingMessageById(msg.id)!.retryCount, 0);
+        db.registerProxy('p1', 'tok', 'localhost:3100');
+        await dispatcher.sweep();
+        assert.equal(db.getPendingMessageById(msg.id)!.status, 'delivered');
+      } finally { dispatcher.stop(); }
+    });
+
+    it('the sweep does not wake a suspended agent', async () => {
+      agent('a-susp', 'suspended');
+      db.enqueueMessage({ sourceAgent: null, targetAgent: 'a-susp', envelope: 'x' });
+      let resumed = 0;
+      const dispatcher = new MessageDispatcher({
+        db, locks: new LockManager(db.rawDb), proxyDispatch: ok, orchestratorHost: 'http://localhost:3000',
+        resumeAgentFn: async () => { resumed++; },
+      });
+      try { await dispatcher.sweep(); } finally { dispatcher.stop(); }
+      assert.equal(resumed, 0);
+    });
+
+    it('a message past the age limit fails and the sending agent is told', async () => {
+      agent('a-gone', 'failed');
+      agent('a-sender');
+      const msg = db.enqueueMessage({ sourceAgent: 'a-sender', targetAgent: 'a-gone', envelope: 'x' });
+      age(msg.id);
+      const dispatcher = makeDispatcher(ok);
+      try { await dispatcher.sweep(); } finally { dispatcher.stop(); }
+      assert.equal(db.getPendingMessageById(msg.id)!.status, 'failed');
+      const notices = db.listPendingMessages('a-sender');
+      assert.equal(notices.length, 1);
+      assert.match(notices[0]!.envelope, /to a-gone was not delivered/);
+    });
+
+    it('a sender that is not an agent is answered on the dashboard, not queued forever', async () => {
+      agent('a-gone', 'failed');
+      const msg = db.enqueueMessage({ sourceAgent: 'telegram:chat', targetAgent: 'a-gone', envelope: 'x' });
+      age(msg.id);
+      const shown: string[] = [];
+      const dispatcher = new MessageDispatcher({
+        db, locks: new LockManager(db.rawDb), proxyDispatch: ok, orchestratorHost: 'http://localhost:3000',
+        onDashboardMessage: (m) => { shown.push(m.message); },
+      });
+      try { await dispatcher.sweep(); } finally { dispatcher.stop(); }
+      assert.equal(shown.length, 1);
+      assert.equal(db.listPendingMessages('telegram:chat').length, 0);
+    });
+
+    it('startup closes messages stranded by the old bug without sending them or telling anyone', async () => {
+      agent('a-old');
+      agent('a-sender');
+      const msg = db.enqueueMessage({ sourceAgent: 'a-sender', targetAgent: 'a-old', envelope: 'x' });
+      db.markAttemptStarted(msg.id);
+      age(msg.id, 450_000);
+      const commands: ProxyCommand[] = [];
+      const dispatcher = makeDispatcher(async (_p, c) => { commands.push(c); return { ok: true }; });
+      try { await dispatcher.drainPending(); } finally { dispatcher.stop(); }
+      assert.equal(db.getPendingMessageById(msg.id)!.status, 'failed');
+      assert.equal(commands.length, 0);
+      assert.equal(db.listPendingMessages('a-sender').length, 0);
+    });
+
+    it('a lock timeout counts as a failed attempt', async () => {
+      agent('a-lock');
+      const msg = db.enqueueMessage({ sourceAgent: null, targetAgent: 'a-lock', envelope: 'x' });
+      const locks = new LockManager(db.rawDb);
+      locks.withLock = async () => { throw new Error('Lock timeout'); };
+      const dispatcher = new MessageDispatcher({ db, locks, proxyDispatch: ok, orchestratorHost: 'http://localhost:3000' });
+      try { await dispatcher.tryDeliver('a-lock'); } finally { dispatcher.stop(); }
+      const row = db.getPendingMessageById(msg.id)!;
+      assert.equal(row.error, 'Lock timeout');
+      assert.equal(row.retryCount, 1);
+      assert.equal(row.lastAttemptAt, null);
+    });
+  });
 });
