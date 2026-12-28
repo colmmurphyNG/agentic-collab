@@ -4129,6 +4129,13 @@ export function startTelegramPolling(ctx: RouteContext, dest: DestinationRecord)
   }, (incomingChatId, caption, file) => routeTelegramFile(ctx, dest, incomingChatId, caption, file));
 }
 
+/** Anyone can write to a Telegram bot, and agents act on what they receive, so only the configured chat gets through. */
+function isConfiguredTelegramChat(dest: DestinationRecord, incomingChatId: string, kind: 'message' | 'file'): boolean {
+  if (incomingChatId === String(dest.config['chatId'])) return true;
+  console.warn(`[telegram] Ignored a ${kind} from unknown chat ${incomingChatId}`);
+  return false;
+}
+
 /**
  * Save a photo or file from Telegram where the addressed agents can read it, then deliver
  * the caption with the path like any other Telegram message. Every failure is reported
@@ -4141,11 +4148,8 @@ export async function routeTelegramFile(
   caption: string,
   file: TelegramFile | null,
 ): Promise<void> {
+  if (!isConfiguredTelegramChat(dest, incomingChatId, 'file')) return;
   const botToken = dest.config['botToken'] as string;
-  if (incomingChatId !== String(dest.config['chatId'])) {
-    console.warn(`[telegram] Ignored a file from unknown chat ${incomingChatId}`);
-    return;
-  }
   const reply = async (text: string): Promise<void> => {
     await ctx.telegramDispatcher.send(botToken, incomingChatId, text).catch(() => false);
   };
@@ -4223,6 +4227,7 @@ export function routeTelegramMessage(
   incomingChatId: string,
   text: string,
 ): void {
+  if (!isConfiguredTelegramChat(dest, incomingChatId, 'message')) return;
   const botToken = dest.config['botToken'] as string;
   console.log(`[telegram] Inbound from chat ${incomingChatId}: ${text.slice(0, 100)}`);
 
