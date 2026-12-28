@@ -553,24 +553,37 @@ describe('Database', () => {
       assert.equal(linked?.queueId, queueMsg.id);
     });
 
-    it('resetStaleAttempts recovers hung deliveries', () => {
-      const msg = db.enqueueMessage({
-        sourceAgent: null,
-        targetAgent: 'agent-stale',
-        envelope: 'stale test',
-      });
+    it('a failed attempt becomes deliverable again after its backoff', () => {
+      const msg = db.enqueueMessage({ sourceAgent: null, targetAgent: 'agent-backoff', envelope: 'x' });
       db.markAttemptStarted(msg.id);
-      // Manually backdate the last_attempt_at to make it stale
-      db.rawDb.prepare(
-        `UPDATE pending_messages SET last_attempt_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds') WHERE id = ?`
-      ).run(msg.id);
+      db.markAttemptFailed(msg.id, 'boom');
+      const failed = db.getPendingMessageById(msg.id)!;
+      assert.equal(failed.lastAttemptAt, null, 'no attempt is running any more');
+      assert.equal(db.getDeliverableMessages('agent-backoff').length, 0, 'still backing off');
+      db.rawDb.prepare("UPDATE pending_messages SET next_attempt_at = '2020-01-01T00:00:00Z' WHERE id = ?").run(msg.id);
+      assert.equal(db.releaseInterruptedAttempts(), 0, 'a finished attempt is not an interrupted one');
+      assert.equal(db.getDeliverableMessages('agent-backoff').length, 1);
+    });
 
-      const reset = db.resetStaleAttempts(60);
-      assert.ok(reset >= 1);
+    it('releaseInterruptedAttempts makes a cut-off delivery deliverable without using a retry', () => {
+      const msg = db.enqueueMessage({ sourceAgent: null, targetAgent: 'agent-cut', envelope: 'x' });
+      db.markAttemptStarted(msg.id);
+      db.rawDb.prepare("UPDATE pending_messages SET next_attempt_at = '2999-01-01T00:00:00Z' WHERE id = ?").run(msg.id);
+      assert.equal(db.releaseInterruptedAttempts(), 1);
+      assert.equal(db.getDeliverableMessages('agent-cut').length, 1);
+      assert.equal(db.getPendingMessageById(msg.id)!.retryCount, 0);
+    });
 
-      const updated = db.getPendingMessageById(msg.id)!;
-      assert.equal(updated.retryCount, 1);
-      assert.ok(updated.nextAttemptAt !== null);
+    it('expirePendingMessages fails only pending rows past the age limit', () => {
+      const old = db.enqueueMessage({ sourceAgent: null, targetAgent: 'agent-exp', envelope: 'old' });
+      const fresh = db.enqueueMessage({ sourceAgent: null, targetAgent: 'agent-exp', envelope: 'fresh' });
+      const done = db.enqueueMessage({ sourceAgent: null, targetAgent: 'agent-exp', envelope: 'done' });
+      db.markMessageDelivered(done.id);
+      db.rawDb.prepare("UPDATE pending_messages SET created_at = '2020-01-01T00:00:00Z' WHERE id IN (?, ?)").run(old.id, done.id);
+      assert.deepEqual(db.expirePendingMessages(24).map(m => m.id), [old.id]);
+      assert.equal(db.getPendingMessageById(old.id)!.status, 'failed');
+      assert.equal(db.getPendingMessageById(fresh.id)!.status, 'pending');
+      assert.equal(db.getPendingMessageById(done.id)!.status, 'delivered');
     });
 
     it('clearPendingMessages removes only pending dashboard messages', () => {

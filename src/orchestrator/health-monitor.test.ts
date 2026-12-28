@@ -1027,6 +1027,8 @@ describe('HealthMonitor', () => {
       proxyId: 'p1',
     });
 
+    db.createAgent({ name: 'notify-me', engine: 'claude', cwd: '/tmp' });
+
     // Enqueue and pre-fail 4 times so next failure is permanent
     const queued = db.enqueueMessage({
       sourceAgent: 'notify-me',
@@ -1105,8 +1107,8 @@ describe('HealthMonitor', () => {
     assert.ok(delivered, 'first message should be delivered');
     assert.equal(deliveryCount, 1);
 
-    // Drain timer is scheduled — wait for it to fire (6s + buffer)
-    await new Promise(resolve => setTimeout(resolve, 6500));
+    // Drain timer is scheduled — wait for it to fire (6s), plus the check that the text left the input box
+    await new Promise(resolve => setTimeout(resolve, 7500));
 
     // Second message should have been delivered by drain
     assert.equal(deliveryCount, 2);

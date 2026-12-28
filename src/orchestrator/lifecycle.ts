@@ -204,6 +204,62 @@ async function dismissStatusScreen(
   return false;
 }
 
+async function capturePane(ctx: LifecycleContext, proxyId: string, tmuxSession: string): Promise<string | null> {
+  const cap = await ctx.proxyDispatch(proxyId, { action: 'capture', sessionName: tmuxSession, lines: 80 });
+  return cap.ok && typeof cap.data === 'string' ? cap.data : null;
+}
+
+const BOX_RULE = /^\s*─{10,}/;
+
+/** Index of Claude Code's input line: a `❯` directly under a rule, and not a menu option. */
+function inputBoxLine(lines: string[]): number {
+  for (let i = lines.length - 1; i > 0; i--) {
+    if (/^\s*❯(?!\s*\d+\.)/.test(lines[i]!) && BOX_RULE.test(lines[i - 1]!)) return i;
+  }
+  return -1;
+}
+
+/**
+ * True when a Claude Code menu has replaced the input box, so typed text would be lost.
+ * A pane that only quotes menu text still shows the box, and reads as clear.
+ */
+export function isMenuOpen(pane: string): boolean {
+  const lines = pane.trimEnd().split('\n').slice(-40);
+  if (inputBoxLine(lines) !== -1) return false;
+  return /Enter to (select|confirm)|Esc to (cancel|exit)|Do you want to proceed\?/i.test(lines.slice(-15).join('\n'));
+}
+
+/**
+ * True when a delivered message sits unsent in the input box of an idle agent. A busy agent
+ * shows a queued message in the same place and submits it by itself, so busy is never stuck.
+ */
+export function isDeliveryUnsent(pane: string): boolean {
+  const lines = pane.trimEnd().split('\n');
+  const at = inputBoxLine(lines);
+  if (at === -1) return false;
+  const typed = lines[at]!.replace(/^\s*❯\s*/, '');
+  if (!typed.startsWith(DELIVERY_TYPED_PREFIX.slice(0, 30))) return false;
+  const footer = lines.slice(at + 1);
+  const idleFooter = footer.some((l) => l.includes('⏵⏵')) && !footer.some((l) => l.includes('esc to interrupt'));
+  const spinner = lines.slice(Math.max(0, at - 8), at).some((l) => /^\s*[·✢✳✶✻✽*] \S+…/.test(l));
+  return idleFooter && !spinner;
+}
+
+const SUBMIT_CHECK_DELAYS_MS = [700, 1000, 1500];
+
+/** Check that a delivery left the input box, pressing Enter again while it has not. */
+async function confirmSubmitted(ctx: LifecycleContext, proxyId: string, tmuxSession: string): Promise<boolean> {
+  for (const [i, delay] of SUBMIT_CHECK_DELAYS_MS.entries()) {
+    await sleep(delay);
+    const pane = await capturePane(ctx, proxyId, tmuxSession);
+    if (pane === null || !isDeliveryUnsent(pane)) return true;
+    if (i < SUBMIT_CHECK_DELAYS_MS.length - 1) {
+      await ctx.proxyDispatch(proxyId, { action: 'send_keys', sessionName: tmuxSession, keys: 'Enter' });
+    }
+  }
+  return false;
+}
+
 /** How many times a capture step reads the pane before giving up, and the gap between reads. */
 export const CAPTURE_DEFAULT_ATTEMPTS = 10;
 export const CAPTURE_DEFAULT_INTERVAL_MS = 500;
@@ -2799,6 +2855,13 @@ export async function deliverToAgent(
         error = 'Agent pane is stuck on the /status screen; message not delivered';
         return;
       }
+      if (effectiveAgent.engine === 'claude') {
+        const before = await capturePane(ctx, proxyId, sessionName(currentAgent));
+        if (before !== null && isMenuOpen(before)) {
+          error = 'A menu is open in the agent pane; message not delivered';
+          return;
+        }
+      }
 
       const hookResult = resolveHook('submit', effectiveAgent.hookSubmit, effectiveAgent, { task: text });
       // Wrap proxyDispatch to throw on failure so dispatchHookResult propagates errors
@@ -2814,6 +2877,10 @@ export async function deliverToAgent(
         agentName: currentAgent.name,
         ...(effectiveAgent.engine === 'claude' ? { typedPrefix: DELIVERY_TYPED_PREFIX } : {}),
       });
+      if (effectiveAgent.engine === 'claude'
+        && !await confirmSubmitted(ctx, proxyId, sessionName(currentAgent))) {
+        error = 'Message is still unsent in the agent input box';
+      }
     } catch (err) {
       error = (err as Error).message ?? 'Unknown delivery error';
     }
