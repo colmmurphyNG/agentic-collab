@@ -1,0 +1,21 @@
+#!/usr/bin/env node
+// owed <agent> [--all]: the "## Owed" lines in the ticket files that name an agent.
+// TICKETS_DIR overrides the default ticket folder.
+
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { formatOwed, readOwned } from '../src/cli/owed.ts';
+
+const args = process.argv.slice(2);
+const agent = args.find((a) => !a.startsWith('-')) ?? process.env['COLLAB_AGENT'];
+if (!agent) {
+  console.error('usage: owed <agent> [--all]');
+  process.exit(2);
+}
+const dir = process.env['TICKETS_DIR'] ?? join(homedir(), 'dev/conductor/scratch/tickets');
+try {
+  console.log(formatOwed(readOwned(dir, agent), agent, new Date().toISOString().slice(0, 10), args.includes('--all')));
+} catch (err) {
+  console.error(`owed: cannot read ${dir}: ${err instanceof Error ? err.message : err}`);
+  process.exit(1);
+}
