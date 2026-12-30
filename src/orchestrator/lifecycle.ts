@@ -1644,24 +1644,9 @@ export function buildRecycleTask(name: string, cwd: string): string {
     `5. Handoff snapshot from the previous instance: the newest \`handoff_${name}_*.md\` in \`${memoryDir}\` (\`ls -1 ${memoryDir}/handoff_${name}_*.md | LC_ALL=C sort | tail -1\`). Read it to recover context.`,
     `6. Notes your previous instance wrote for this session: any \`handoff*.md\` in \`${cwd}/scratch/\` from the last day.`,
     '7. If the handoff, your notes, your messages or your branch name point at a ticket, read its state file before anything else: `~/dev/conductor/scratch/tickets/phx-XXXX.md` (or `pr-<repo>-<number>.md`). It may not exist yet. If a startup-context block above already shows that ticket\'s `## Now`, open the file only for what it does not show.',
-    `8. Do the owed work FIRST, before going idle: every \`## Owed\` line that names you (${name}) as who does it, and every item those notes leave for "the fresh session" or "after recycle". Reading them is not enough; work left for this session is waiting on you. List your owed lines across all tickets with one command, and do not read or grep every ticket file instead: ${owedCommand(name)}`,
+    `8. Do the owed work FIRST, before going idle: every \`## Owed\` line that names you (${name}) as who does it, and every item those notes leave for "the fresh session" or "after recycle". Reading them is not enough; work left for this session is waiting on you. List your owed lines across all tickets with one command, and do not read or grep every ticket file instead: \`owed ${name}\`. A long list is shortened to what can be done now; the tickets it only names are waiting for an event.`,
     'Then resume your work; notify the operator if anything needs attention.',
   ].join('\n');
-}
-
-/**
- * One command that prints only the `## Owed` lines naming the agent, across
- * every ticket file. Reading whole ticket files to find them cost up to 7k
- * tokens per restart; this prints a few lines.
- */
-function owedCommand(name: string): string {
-  // Owner-only: the name ends the line ("... tl.") or follows "Owner:" / "Who:",
-  // so an item that merely mentions the agent is not listed.
-  const awk =
-    `/^## /{o=($0=="## Owed"); next} ` +
-    `o && NF && ($0 ~ ("(^|[^A-Za-z0-9-])" n "[.)]*[[:space:]]*$") || $0 ~ ("[OoWw](wner|ho):?[[:space:]]+" n "([^A-Za-z0-9-]|$)")) ` +
-    `{f=FILENAME; sub(/.*\\//,"",f); print f": "$0}`;
-  return `\`awk -v n='${name}' '${awk}' ~/dev/conductor/scratch/tickets/*.md\``;
 }
 
 /** Longest message body a handoff quotes in full; the rest is one lookup away. */
