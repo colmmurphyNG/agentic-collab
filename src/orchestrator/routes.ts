@@ -3702,7 +3702,7 @@ function notifyDestinations(enabled: DestinationRecord[], agent: string | undefi
 }
 
 route('POST', '/api/notify', async (req, res, _match, ctx) => {
-  const body = await readJson<{ agent?: string; message?: string; priority?: string; afterReply?: boolean }>(req);
+  const body = await readJson<{ agent?: string; message?: string; priority?: string; afterReply?: boolean; sentTo?: string }>(req);
   const agent = body.agent;
   const message = body.message;
   const priority = body.priority ?? 'normal';
@@ -3724,7 +3724,12 @@ route('POST', '/api/notify', async (req, res, _match, ctx) => {
   if (alreadyForwarded) {
     console.log(`[notify] notify_id=${notifyId} skipped dest=${forwardedRoute.destName} reason=already_forwarded_by_reply`);
   }
-  const destinations = alreadyForwarded ? [] : notifyDestinations(enabled, agent);
+  // `sentTo` names the chat the caller just posted this text to itself.
+  const alreadySent = enabled.some((d) => d.type === 'telegram' && d.name === body.sentTo);
+  if (alreadySent) {
+    console.log(`[notify] notify_id=${notifyId} skipped dest=${body.sentTo} reason=already_sent_by_caller`);
+  }
+  const destinations = alreadyForwarded || alreadySent ? [] : notifyDestinations(enabled, agent);
   console.log(`[notify] notify_id=${notifyId} agent=${agent ?? '<none>'} priority=${priority} destinations=${destinations.map((d) => d.name).join(',') || '<none>'} bytes=${message.length}`);
 
   let sent = 0;

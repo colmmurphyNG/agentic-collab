@@ -103,6 +103,27 @@ describe('several Telegram destinations', () => {
     assert.equal(sendCalls.length, 0);
   });
 
+  it('should send no second copy when the caller already posted to a chat', async () => {
+    db.createDestination({ name: 'direct-main', type: 'telegram', config: { botToken: 'direct-main', chatId: '1' } });
+    db.createDestination({ name: 'direct-dd', type: 'telegram', config: { botToken: 'direct-dd', chatId: '1', defaultAgent: 'dd' } });
+
+    const { status, data } = await api('POST', '/api/notify', { message: 'once', agent: 'dd', sentTo: 'direct-main' });
+
+    assert.equal(status, 200);
+    assert.equal((data as { attempted: number }).attempted, 0);
+    assert.equal(sendCalls.length, 0);
+  });
+
+  it('should still send when sentTo names no enabled chat', async () => {
+    db.createDestination({ name: 'direct-off', type: 'telegram', config: { botToken: 'direct-off', chatId: '1' } });
+    db.updateDestination('direct-off', { enabled: false });
+    db.createDestination({ name: 'direct-on', type: 'telegram', config: { botToken: 'direct-on', chatId: '1' } });
+
+    for (const sentTo of ['direct-off', 'missing', '']) await api('POST', '/api/notify', { message: 'hi', sentTo });
+
+    assert.deepEqual(sendCalls.map(c => c.token), ['direct-on', 'direct-on', 'direct-on']);
+  });
+
   it('still sends when the chat the route points to is switched off', async () => {
     db.createDestination({ name: 'notify-tg-11', type: 'telegram', config: { botToken: 't11', chatId: '47' } });
     db.updateDestination('notify-tg-11', { enabled: false });

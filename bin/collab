@@ -251,8 +251,7 @@ async function dispatchSend({ target, topic, message, replyReminder, inReplyTo, 
     });
     console.log('sent to telegram');
     if (notify) {
-      const fromAgent = agentName() || undefined;
-      await api('POST', '/api/notify', { agent: fromAgent, message: formattedMessage, priority: notify }).catch(() => {});
+      await api('POST', '/api/notify', { agent: fromAgent, message: formattedMessage, priority: notify, sentTo: destName }).catch(() => {});
     }
     return;
   }
