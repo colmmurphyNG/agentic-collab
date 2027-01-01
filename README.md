@@ -188,6 +188,16 @@ curl -X POST "http://localhost:3000/api/dashboard/upload?agent=my-agent&filename
 
 After upload, the agent receives: `I uploaded /path/to/cwd/config.json` via the message delivery pipeline.
 
+## Telegram voice notes
+
+A voice note sent to a Telegram bot reaches the agent as text, and the chat gets the text that was heard. Whisper does this on the host, so the recording goes to no other service than Telegram. It needs a Mac with Apple silicon, `uv` and `ffmpeg`:
+
+```bash
+./scripts/setup-voice.sh   # about 2.5 GB, once
+```
+
+To help it with names, list them in `~/.config/agentic-collab/voice-words.txt`. `VOICE_DIR` changes the install folder (default `~/.local/share/agentic-collab/voice`).
+
 ## Personas
 
 Persona files in `persistent-agents/` are the single source of truth for agent configuration. Each `.md` file defines an agent with YAML-like frontmatter:

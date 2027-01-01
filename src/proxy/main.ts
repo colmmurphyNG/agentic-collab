@@ -19,6 +19,7 @@ import { resolveSecret, waitForSecret, discoverOrchestrator, getSecretPath, hasD
 import { getVersion } from '../shared/version.ts';
 import * as tmux from './tmux.ts';
 import { writeCodexProfile, removeCodexProfile } from './codex-profile.ts';
+import { readVoice, transcribe, VoiceNotSetUpError } from './transcribe.ts';
 import type { ProxyCommand, ProxyResponse } from '../shared/types.ts';
 
 // Ensure the collab CLI (bin/collab) is on PATH for spawned tmux sessions.
@@ -293,6 +294,23 @@ const server = createServer(async (req, res) => {
       // Clean up partial file
       try { unlinkSync(targetPath); } catch { /* may not exist yet */ }
       json(res, 500, { ok: false, error: (err as Error).message });
+    }
+    return;
+  }
+
+  // Voice note to text — token-protected
+  if (req.method === 'POST' && req.url === '/transcribe') {
+    const incomingToken = req.headers['x-proxy-token'];
+    if (typeof incomingToken !== 'string' || incomingToken.length !== token.length ||
+        !timingSafeEqual(Buffer.from(incomingToken), Buffer.from(token))) {
+      json(res, 401, { ok: false, error: 'Invalid token' });
+      return;
+    }
+    try {
+      json(res, 200, { ok: true, data: { text: await transcribe(await readVoice(req)) } });
+    } catch (err) {
+      console.error(`[proxy] Transcription failed: ${(err as Error).message}`);
+      json(res, err instanceof VoiceNotSetUpError ? 501 : 500, { ok: false, error: (err as Error).message });
     }
     return;
   }

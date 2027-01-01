@@ -16,8 +16,13 @@ describe('telegramFileOf', () => {
     assert.equal(file?.name, 'telegram-8-..-a-b-c.png');
   });
 
+  it('marks a voice note', () => {
+    const file = telegramFileOf({ message_id: 9, chat, voice: { file_id: 'v', file_size: 3 } });
+    assert.deepEqual(file, { fileId: 'v', name: 'telegram-9.ogg', size: 3, voice: true });
+  });
+
   it('tells unsupported media apart from no media', () => {
-    assert.equal(telegramFileOf({ message_id: 9, chat, voice: {} }), null);
+    assert.equal(telegramFileOf({ message_id: 9, chat, video: {} }), null);
     assert.equal(telegramFileOf({ message_id: 9, chat }), undefined);
   });
 });

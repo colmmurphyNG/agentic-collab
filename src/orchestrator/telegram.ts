@@ -17,7 +17,7 @@ export type InboundTelegramMessage = {
   text: string;
 };
 
-export type TelegramFile = { fileId: string; name: string; size: number };
+export type TelegramFile = { fileId: string; name: string; size: number; /** A voice note, to be turned into text. */ voice?: true };
 
 type RawTelegramMessage = {
   message_id: number;
@@ -27,7 +27,7 @@ type RawTelegramMessage = {
   media_group_id?: string;
   photo?: Array<{ file_id: string; file_size?: number }>;
   document?: { file_id: string; file_name?: string; file_size?: number };
-  voice?: unknown;
+  voice?: { file_id: string; file_size?: number };
   audio?: unknown;
   video?: unknown;
   video_note?: unknown;
@@ -35,7 +35,7 @@ type RawTelegramMessage = {
 };
 
 /**
- * The file in a message; null for a kind that cannot be passed on (voice, video, sticker),
+ * The file in a message; null for a kind that cannot be passed on (music, video, sticker),
  * undefined when the message carries no media at all.
  */
 export function telegramFileOf(m: RawTelegramMessage): TelegramFile | null | undefined {
@@ -46,7 +46,8 @@ export function telegramFileOf(m: RawTelegramMessage): TelegramFile | null | und
     const safe = (m.document.file_name ?? 'file').replace(/[^a-zA-Z0-9._-]+/g, '-').slice(-100);
     return { fileId: m.document.file_id, name: `telegram-${m.message_id}-${safe}`, size: m.document.file_size ?? 0 };
   }
-  return m.voice || m.audio || m.video || m.video_note || m.sticker ? null : undefined;
+  if (m.voice) return { fileId: m.voice.file_id, name: `telegram-${m.message_id}.ogg`, size: m.voice.file_size ?? 0, voice: true };
+  return m.audio || m.video || m.video_note || m.sticker ? null : undefined;
 }
 
 export class TelegramDispatcher {
@@ -107,8 +108,8 @@ export class TelegramDispatcher {
   /**
    * Start long polling for inbound messages of one destination. Restarts it when it is
    * already polling; other destinations are not affected.
-   * Calls onMessage for each text message received, and onFile for each photo, file
-   * or unsupported kind of media (file is null for the latter).
+   * Calls onMessage for each text message received, and onFile for each photo, file,
+   * voice note or unsupported kind of media (file is null for the latter).
    * Retries on error after 5s delay.
    */
   startPolling(
