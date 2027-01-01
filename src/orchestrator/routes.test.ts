@@ -1493,6 +1493,80 @@ describe('routeTelegramMessage — inbound routing', () => {
     });
   });
 
+  describe('voice notes', () => {
+    const voice = { fileId: 'v1', name: 'telegram-8.ogg', size: 5, voice: true as const };
+    let proxy: Server;
+    let answer: { status: number; body: unknown };
+    let requests: string[];
+    let sent: string[];
+    let voiceCtx: RouteContext;
+
+    beforeEach(async () => {
+      requests = [];
+      sent = [];
+      answer = { status: 200, body: { ok: true, data: { text: 'Restart conductor.' } } };
+      proxy = createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; }).on('end', () => {
+          requests.push(`${req.url} ${req.headers['x-proxy-token']} ${body}`);
+          res.writeHead(answer.status);
+          res.end(JSON.stringify(answer.body));
+        });
+      });
+      await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+      db.registerProxy('p1', 'tok', `127.0.0.1:${(proxy.address() as { port: number }).port}`);
+      db.createAgent({ name: 'dev', engine: 'claude', cwd: '/work', proxyId: 'p1' });
+      voiceCtx = {
+        ...ctx,
+        telegramDispatcher: {
+          send: async (_t: string, _c: string, text: string) => { sent.push(text); return true; },
+          downloadFile: async () => Buffer.from('sound'),
+        } as unknown as typeof ctx.telegramDispatcher,
+      };
+    });
+
+    afterEach(() => { proxy.close(); });
+
+    it('delivers the text to the default agent, tells the chat what was heard, and arms the reply route', async () => {
+      await routeTelegramFile(voiceCtx, makeDest({ defaultAgent: 'dev' }), '12345', '', voice);
+      assert.deepEqual(requests, ['/transcribe tok sound']);
+      assert.equal(db.listPendingMessages('dev')[0]!.envelope,
+        'Restart conductor.\n\n(Voice note, turned into text by a computer. Names may be wrong.)');
+      assert.deepEqual(sent, ['I heard: Restart conductor.']);
+      assert.equal(listTelegramRoutes().length, 1);
+    });
+
+    it('sends to every agent named in the caption', async () => {
+      db.createAgent({ name: 'two', engine: 'claude', cwd: '/work', proxyId: 'p1' });
+      await routeTelegramFile(voiceCtx, makeDest(), '12345', '@dev @two listen', voice);
+      assert.equal(requests.length, 1);
+      for (const name of ['dev', 'two']) {
+        assert.match(db.listPendingMessages(name)[0]!.envelope, /^listen\n\nRestart conductor\./);
+      }
+    });
+
+    it('cuts a long text in the chat but not for the agent', async () => {
+      const long = 'word '.repeat(2000).trim();
+      answer.body = { ok: true, data: { text: long } };
+      await routeTelegramFile(voiceCtx, makeDest({ defaultAgent: 'dev' }), '12345', '', voice);
+      assert.ok(sent[0]!.length < 4096);
+      assert.ok(db.listPendingMessages('dev')[0]!.envelope.startsWith(long));
+    });
+
+    it('delivers nothing and says so when there is no text', async () => {
+      const dest = makeDest({ defaultAgent: 'dev' });
+      answer.body = { ok: true, data: { text: '' } };
+      await routeTelegramFile(voiceCtx, dest, '12345', '', voice);
+      answer = { status: 501, body: { ok: false, error: 'not set up' } };
+      await routeTelegramFile(voiceCtx, dest, '12345', '', voice);
+      await routeTelegramFile(voiceCtx, dest, '999', '', voice);
+      assert.equal(db.listPendingMessages('dev').length, 0);
+      assert.equal(sent.length, 2);
+      assert.ok(sent.every((s) => s.startsWith('Not delivered: ')));
+      assert.equal(requests.length, 2);
+    });
+  });
+
   it('routes an @-prefixed message to the named agent', () => {
     db.createAgent({ name: 'dev', engine: 'claude', cwd: '/tmp', proxyId: 'p1' });
     db.registerProxy('p1', 'tok', 'localhost:3100');

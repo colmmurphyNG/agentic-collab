@@ -4164,7 +4164,8 @@ function isConfiguredTelegramChat(dest: DestinationRecord, incomingChatId: strin
 /**
  * Save a photo or file from Telegram where the addressed agents can read it, then deliver
  * the caption with the path like any other Telegram message. Every failure is reported
- * back to the chat: the sender cannot see that a photo was lost.
+ * back to the chat: the sender cannot see that a photo was lost. A voice note is delivered
+ * as text, and the chat gets the text that was heard so that mistakes show.
  */
 export async function routeTelegramFile(
   ctx: RouteContext,
@@ -4178,7 +4179,7 @@ export async function routeTelegramFile(
   const reply = async (text: string): Promise<void> => {
     await ctx.telegramDispatcher.send(botToken, incomingChatId, text).catch(() => false);
   };
-  if (!file) return reply('Not delivered: I can only pass on text, photos and files.');
+  if (!file) return reply('Not delivered: I can only pass on text, photos, files and voice notes.');
   if (file.size > TELEGRAM_FILE_MAX_BYTES) return reply('Not delivered: the file is over 20 MB, the Telegram limit for bots.');
 
   const tags = caption.match(/^(?:@[a-zA-Z0-9_-]+(?:\s+|$))+/)?.[0] ?? '';
@@ -4197,6 +4198,19 @@ export async function routeTelegramFile(
     return reply('Not delivered: I could not download it from Telegram. Please send it again.');
   }
 
+  if (file.voice) {
+    const heard = await transcribeVoice(ctx, names, content).catch((err: Error) => {
+      console.error(`[telegram] Transcription of ${file.name} failed: ${err.message}`);
+      return null;
+    });
+    if (heard === null) return reply('Not delivered: I could not turn the voice note into text. Please type it instead.');
+    if (!heard) return reply('Not delivered: I heard no words in the voice note.');
+    await reply(`I heard: ${heard.length > MAX_HEARD_CHARS ? `${heard.slice(0, MAX_HEARD_CHARS)}… (cut here, the agent gets all of it)` : heard}`);
+    const note = `${text}${text ? '\n\n' : ''}${heard}\n\n(Voice note, turned into text by a computer. Names may be wrong.)`;
+    routeTelegramMessage(ctx, dest, incomingChatId, `${names.map((n) => `@${n}`).join(' ')} ${note}`);
+    return;
+  }
+
   for (const name of names) {
     const agent = ctx.db.getAgent(name);
     if (!agent) {
@@ -4211,6 +4225,25 @@ export async function routeTelegramFile(
       await reply(`Not delivered to ${name}: I could not save it on the computer.`);
     }
   }
+}
+
+/** Telegram refuses messages over 4096 characters. */
+const MAX_HEARD_CHARS = 3900;
+
+/** Turn a voice note into text on the computer of the first addressed agent that has one. */
+async function transcribeVoice(ctx: RouteContext, names: string[], content: Buffer): Promise<string> {
+  const proxyId = names.map((n) => ctx.db.getAgent(n)?.proxyId).find(Boolean);
+  const proxy = proxyId ? ctx.db.getProxy(proxyId) : ctx.db.listProxies()[0];
+  if (!proxy) throw new Error('no proxy');
+  const resp = await fetch(`http://${proxy.host}/transcribe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream', 'x-proxy-token': proxy.token },
+    body: new Uint8Array(content),
+    signal: AbortSignal.timeout(180_000),
+  });
+  const result = await resp.json() as { ok: boolean; data?: { text?: string }; error?: string };
+  if (!result.ok || typeof result.data?.text !== 'string') throw new Error(result.error ?? `proxy answered ${resp.status}`);
+  return result.data.text;
 }
 
 /** Write a file through the agent's proxy: into <cwd>/scratch when that exists, else <cwd>. */
